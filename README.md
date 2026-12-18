@@ -136,8 +136,6 @@ explicit hub selection, and existing feed/profile behavior.
 
 For browser regression checks, serve the repository over local HTTP:
 
-- `tests/avatar-navigation.html` switches feed tabs with a test wrapper and
-  fresh user cards. It should report one thumbnail request after five switches.
 - `tests/editor-layout.html` checks editor sizing, Save/Cancel behavior and
   composer layering. Add `?touch=1` to apply the stylesheet's coarse-pointer
   rules on a desktop browser, or `?preview=buttons&touch=1` to keep the editor
@@ -151,11 +149,19 @@ For browser regression checks, serve the repository over local HTTP:
   one server-info request and one language load, including when the wrapper
   sends no open notification. Its reconnect button should refresh data without
   loading the language again. No node or account is required.
+- `tests/avatar-navigation.html` switches feed tabs with a test wrapper and
+  fresh user cards. It should report one thumbnail request after five switches.
 
 To compare navigation or startup with the original source, extract commit `b4df249` into
 an `EpixPost-before` directory next to this repository, serve their parent
 directory, and open the corresponding fixture with `?source=before` or
 `?source=after`.
+
+### Updating the avatar helper
+
+The local copy of `js/lib/epix-avatar.js` adds a bounded thumbnail cache scoped
+to the active account. When importing a new version from EpixNet, preserve that
+behavior and rerun the profile avatar and navigation tests.
 
 ### Publishing this update
 
