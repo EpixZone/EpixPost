@@ -23,9 +23,10 @@ function fixture() {
     clearTimeout(id) { timers.delete(id); },
     LogMixin: {},
   });
-  vm.runInContext(fs.readFileSync(path.join(__dirname, "../js/utils/ImageDownload.js"), "utf8"), context);
-  context.ImageDownload = context.window.ImageDownload;
-  vm.runInContext(fs.readFileSync(path.join(__dirname, "../js/PostMeta.js"), "utf8"), context);
+  for (const file of ["utils/ImageDownload", "utils/Overlay", "PostMeta"]) {
+    vm.runInContext(fs.readFileSync(path.join(__dirname, "../js", file + ".js"), "utf8"), context);
+    Object.assign(context, context.window);
+  }
   const download = context.ImageDownload.forPath("merged-EpixPost/hub/data/users/author/photo.jpg");
   const tag = { isConnected: true, getBoundingClientRect: () => ({ top: 10, bottom: 300 }) };
   download.watch(tag, () => true);
@@ -173,4 +174,42 @@ test("the component respects data saver during its initial visibility check", ()
   assert.equal(f.images.length, 0);
   row.handleRetryClick();
   assert.equal(f.calls[1].cmd, "fileNeed", "an explicit click still downloads");
+});
+
+test("the lightbox opens a downloaded file and releases the scroll lock on tap or Escape", () => {
+  const { context, calls, download } = fixture();
+  const listeners = new Map(), classes = new Set();
+  context.document = {
+    body: { classList: { add: name => classes.add(name), remove: name => classes.delete(name) } },
+    addEventListener: (name, fn) => listeners.set(name, fn),
+    removeEventListener(name, fn) {
+      assert.equal(listeners.get(name), fn);
+      listeners.delete(name);
+    }
+  };
+  context.h = (tag, attrs, child) => ({ tag, attrs, child });
+  const overlay = context.Page.overlay = new context.window.Overlay();
+  const post = { user: { getPath: () => "merged-EpixPost/hub/data/users/author" }, row: { post_id: "photo" } };
+  const photo = new context.window.PostMeta(post, {});
+  photo.image_preview = { optional_info: { is_downloaded: false } };
+  photo.handleImageClick();
+  assert.equal(calls[0].cmd, "fileNeed");
+  assert.equal(overlay.render().child, undefined);
+  assert.equal(classes.size, 0);
+
+  download.loaded = true;
+  for (const action of ["tap", "escape"]) {
+    assert.equal(photo.handleImageClick(), false);
+    assert.ok(classes.has("image-open"));
+    const view = overlay.render();
+    assert.equal(view.child.tag, "img");
+    assert.equal(view.child.attrs.src, download.path);
+    listeners.get("keydown")({ key: "Enter" });
+    assert.ok(overlay.render().attrs.classes.visible);
+    if (action === "tap") view.attrs.onclick();
+    else listeners.get("keydown")({ key: "Escape" });
+    assert.equal(overlay.render().child, undefined);
+    assert.equal(listeners.size, 0);
+    assert.equal(classes.size, 0);
+  }
 });

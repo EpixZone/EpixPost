@@ -74,10 +74,10 @@
       this.image_download.load();
     }
 
-    handleImageClick(e) {
+    handleImageClick() {
       var ref;
       if (this.loaded || ((ref = this.image_preview.optional_info) != null ? ref.is_downloaded : void 0)) {
-        Page.overlay.zoomImageTag(e.currentTarget, this.image_preview.width, this.image_preview.height);
+        Page.overlay.showImage(this.getImagePath());
       } else {
         this.image_download.start(true);
       }

@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Post image lightbox check</title>
+<link rel="stylesheet" href="../css/all.css">
+<style>
+  main { width: min(480px, 85%); margin: 120px auto 200vh }
+  #status { white-space: pre-wrap }
+</style>
+<body class="loaded">
+<div id="Overlay"></div>
+<main>
+  <h1>Post image lightbox</h1>
+  <p id="status" role="status">Running…</p>
+  <p>Tap a photo to open it. Check all four edges, rotate the device and try scrolling. Tap again to close.</p>
+  <div id="photos"></div>
+</main>
+<script src="../js/lib/maquette.js"></script>
+<script src="../js/utils/LogMixin.js"></script>
+<script src="../js/utils/ImagePreview.js"></script>
+<script src="../js/utils/ImageDownload.js"></script>
+<script src="../js/utils/Overlay.js"></script>
+<script src="../js/PostMeta.js"></script>
+<script>
+window.h = maquette.h;
+window.Page = {
+  projector: maquette.createProjector(), overlay: new Overlay(),
+  scrollwatcher: { add() {} }
+};
+const shapes = [[1024, 1024], [1600, 480], [480, 1600], [120, 80]];
+const photos = shapes.map(([width, height], id) => {
+  const canvas = document.createElement("canvas");
+  canvas.width = width;
+  canvas.height = height;
+  const context = canvas.getContext("2d");
+  context.fillStyle = "#2962ab";
+  context.fillRect(0, 0, width, height);
+  context.fillStyle = "white";
+  const edge = Math.min(width, height) / 20;
+  context.fillRect(edge, edge, width - 2 * edge, height - 2 * edge);
+  context.fillStyle = "#162235";
+  context.font = edge * 2 + "px sans-serif";
+  context.textAlign = "center";
+  context.fillText(width + " × " + height, width / 2, height / 2);
+  const post = { user: { getPath: () => "fixture" }, row: { post_id: id } };
+  const photo = new PostMeta(post, { img: [width, height].join(",") });
+  const image = canvas.toDataURL();
+  photo.getImagePath = () => image;
+  photo.image_download.loaded = true;
+  return photo;
+});
+Page.projector.replace(document.querySelector("#Overlay"), Page.overlay.render);
+Page.projector.append(document.querySelector("#photos"), () => h("div.post", photos.map(photo => photo.render())));
+const nextFrame = () => new Promise(resolve => requestAnimationFrame(resolve));
+async function checkLightbox() {
+  window.scrollTo(0, 80);
+  await nextFrame();
+  const startingY = window.scrollY;
+  const links = document.querySelectorAll(".post .fullsize");
+  for (const [i, link] of links.entries()) {
+    const [width, height] = shapes[i];
+    link.click();
+    await nextFrame();
+    const overlay = document.querySelector("#Overlay.visible");
+    const photo = overlay.querySelector("img");
+    if (!photo) throw new Error("Expected a full image in the overlay");
+    await photo.decode();
+    const box = photo.getBoundingClientRect();
+    const frame = overlay.getBoundingClientRect();
+    const scale = Math.min(1, frame.width / width, frame.height / height);
+    if (Math.abs(box.width - scale * width) > 1 || Math.abs(box.height - scale * height) > 1 ||
+        Math.abs(box.left + box.right - frame.width) > 2 || Math.abs(box.top + box.bottom - frame.height) > 2 ||
+        Math.abs(frame.top) > 1 || Math.abs(frame.height - innerHeight) > 1) {
+      throw new Error(width + " × " + height + " did not fit the viewport");
+    }
+    if (getComputedStyle(document.body).overflowY !== "hidden") throw new Error("Feed still scrollable");
+    photo.click();
+    await nextFrame();
+    if (document.querySelector("#Overlay.visible") || getComputedStyle(document.body).overflowY !== "auto" ||
+        Math.abs(window.scrollY - startingY) > 1) throw new Error("Closing did not restore the feed");
+  }
+}
+function report(result, detail) {
+  document.documentElement.dataset.testStatus = result;
+  document.getElementById("status").textContent = result.toUpperCase() + " · " + detail;
+}
+checkLightbox().then(() => report("pass", "4 image sizes fit, scroll locked and restored"),
+  error => report("fail", error.message));
+</script>
+</body>
+</html>

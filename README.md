@@ -136,6 +136,9 @@ explicit hub selection, and existing feed/profile behavior.
 
 For browser regression checks, serve the repository over local HTTP:
 
+- `tests/lightbox.html` opens and closes square, landscape, portrait and small
+  images using the post renderer. Check the reported fit and scroll position,
+  then tap a photo, rotate the device and try scrolling while the image is open.
 - `tests/editor-layout.html` checks editor sizing, Save/Cancel behavior and
   composer layering. Add `?touch=1` to apply the stylesheet's coarse-pointer
   rules on a desktop browser, or `?preview=buttons&touch=1` to keep the editor
