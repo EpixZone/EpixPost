@@ -136,6 +136,8 @@ explicit hub selection, and existing feed/profile behavior.
 
 For browser regression checks, serve the repository over local HTTP:
 
+- `tests/avatar-navigation.html` switches feed tabs with a test wrapper and
+  fresh user cards. It should report one thumbnail request after five switches.
 - `tests/editor-layout.html` checks editor sizing, Save/Cancel behavior and
   composer layering. Add `?touch=1` to apply the stylesheet's coarse-pointer
   rules on a desktop browser, or `?preview=buttons&touch=1` to keep the editor
