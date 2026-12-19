@@ -11,15 +11,23 @@ function fixture({ announced = true, connected = true, languageReady = true, ser
   const messages = [], calls = [], timers = [], listeners = [], languageCallbacks = [], queuedReads = [];
   const classes = new Set(), loading = { textContent: "Connecting..." };
   let languageLoads = 0, siteUpdates = 0, contentUpdates = 0;
+  const wrapperOrigin = "http://post.epix";
+  const location = new URL("http://post.content.epix/index.html?wrapper_nonce=test");
   const context = {
+    URL, location,
     console: { log() {} },
-    location: { href: "http://post.epix/index.html?wrapper_nonce=test", pathname: "/index.html" },
-    document: { location: { href: "http://post.epix/index.html?wrapper_nonce=test", host: "post.epix" },
+    document: { location,
       documentElement: {}, body: { classList: { add: value => classes.add(value) } },
       getElementById(id) { return id === "loading-step" ? loading : null; } },
     base: { href: "http://post.epix/" },
     addEventListener(event, cb) { if (event === "message") listeners.push(cb); },
-    parent: { postMessage(message) { calls.push(message.cmd); messages.push(message); } },
+    parent: {
+      postMessage(message, targetOrigin) {
+        assert.equal(targetOrigin, wrapperOrigin);
+        calls.push(message.cmd);
+        messages.push(message);
+      }
+    },
     Time: { timestamp: () => 100 }, _: value => value,
     marked: { Renderer: class {} },
     setTimeout(fn, delay) { const timer = { fn, delay }; timers.push(timer); return timer; },
@@ -71,7 +79,9 @@ function fixture({ announced = true, connected = true, languageReady = true, ser
   };
   const page = context.Page = new context.EpixPost();
   page.createProjector();
-  function deliver(data) { listeners.forEach(listener => listener({ data })); }
+  function deliver(data, { source = context.parent, origin = wrapperOrigin } = {}) {
+    listeners.forEach(listener => listener({ data, source, origin }));
+  }
   function answer(message, result) { deliver({ cmd: "response", to: message.id, result }); }
   const heldServer = [];
   function drain() {
@@ -94,7 +104,7 @@ function fixture({ announced = true, connected = true, languageReady = true, ser
     assert.ok(remaining > 0, "startup must not enqueue an unbounded command loop");
   }
   return { page, calls, classes, loading, timers, drain,
-    open() { deliver({ cmd: "wrapperOpenedWebsocket" }); },
+    open(sender) { deliver({ cmd: "wrapperOpenedWebsocket" }, sender); },
     connect() {
       connected = true;
       messages.push(...queuedReads.splice(0));
@@ -139,6 +149,19 @@ test("a real reconnect refreshes current data without loading language again", (
   assert.equal(f.siteUpdates, initialUpdates + 1);
   assert.equal(f.contentUpdates, 1);
   assert.equal(f.languageLoads, 1);
+});
+
+test("reconnect notifications must come from the parent at the expected wrapper origin", () => {
+  const f = fixture({ announced: false });
+  f.drain();
+  const initialUpdates = f.siteUpdates;
+  f.open({ origin: "http://other.epix" });
+  f.open({ source: {} });
+  f.drain();
+  assert.equal(f.siteUpdates, initialUpdates);
+  f.open();
+  f.drain();
+  assert.equal(f.siteUpdates, initialUpdates + 1);
 });
 
 test("startup reads wait for a delayed connection and do not duplicate when it opens", () => {
