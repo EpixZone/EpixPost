@@ -24,23 +24,10 @@
       this.query_failed = false;
     }
 
-    // Fingerprint of the grouped rows: background refreshes that return the
-    // same content skip the re-render (same idea as PostList.getContentKey)
+    // Include the reply target and body, even when a replacement comment
+    // has the same timestamp or an edit keeps the same number of characters.
     getContentKey(row_groups) {
-      var parts = [];
-      for (var i = 0; i < row_groups.length; i++) {
-        var group = row_groups[i];
-        for (var j = 0; j < group.length; j++) {
-          var row = group[j];
-          parts.push([
-            row.type, row.date_added, row.site, row.auth_address,
-            row.subject.hub, row.subject.auth_address, row.post_id,
-            row.subject.user_name, row.subject.cert_user_id,
-            row.body != null ? row.body.length : 0
-          ].join("."));
-        }
-      }
-      return parts.join("|");
+      return JSON.stringify(row_groups);
     }
 
     // The feed's hub filter, or null. Same validation as PostList.getFeedHub:
@@ -54,7 +41,7 @@
       if (!feed_hub || !/^epix1[a-z0-9]+$/.test(feed_hub)) {
         return null;
       }
-      if (!Page.merged_sites || !Page.merged_sites[feed_hub]) {
+      if (!Page.merged_sites || !Page.merged_sites[feed_hub] || !PostRemoval.allowed(feed_hub)) {
         return null;
       }
       return feed_hub;
@@ -85,12 +72,12 @@
         where += "AND json.site = :feed_hub ";
       }
       where += "AND " + PostRemoval.sqlScope("json.site") + " ";
-      var query = "SELECT\n 'comment' AS type, json.*,\n json.site || \"/\" || post_uri AS subject, body, date_added,\n NULL AS subject_auth_address, NULL AS subject_hub, NULL AS subject_user_name\nFROM\n json\nLEFT JOIN comment USING (json_id)\n " + where + "\n\nUNION ALL\n\nSELECT\n 'post_like' AS type, json.*,\n json.site || \"/\" || post_uri AS subject, '' AS body, date_added,\n NULL AS subject_auth_address, NULL AS subject_hub, NULL AS subject_user_name\nFROM\n json\nLEFT JOIN post_like USING (json_id)\n " + where;
+      var query = "SELECT\n 'comment' AS type, json.*,\n json.site || '/' || post_uri AS subject, body, date_added, comment.comment_id AS comment_id,\n NULL AS subject_auth_address, NULL AS subject_hub, NULL AS subject_user_name\nFROM\n json\nLEFT JOIN comment USING (json_id)\n " + where + "\n\nUNION ALL\n\nSELECT\n 'post_like' AS type, json.*,\n json.site || '/' || post_uri AS subject, '' AS body, date_added, NULL AS comment_id,\n NULL AS subject_auth_address, NULL AS subject_hub, NULL AS subject_user_name\nFROM\n json\nLEFT JOIN post_like USING (json_id)\n " + where;
       if (this.directories !== "all") {
-        query += "UNION ALL\n\nSELECT\n 'follow' AS type, json.*,\n follow.hub || \"/\" || follow.auth_address AS subject, '' AS body, date_added,\n follow.auth_address AS subject_auth_address, follow.hub AS subject_hub, follow.user_name AS subject_user_name\nFROM\n json\nLEFT JOIN follow USING (json_id)\n " + where;
+        query += "UNION ALL\n\nSELECT\n 'follow' AS type, json.*,\n follow.hub || '/' || follow.auth_address AS subject, '' AS body, date_added, NULL AS comment_id,\n follow.auth_address AS subject_auth_address, follow.hub AS subject_hub, follow.user_name AS subject_user_name\nFROM\n json\nLEFT JOIN follow USING (json_id)\n " + where;
       }
       query += "\nORDER BY date_added DESC\nLIMIT " + (this.limit + 1);
-      var params = { directories: this.directories };
+      var params = {};
       if (feed_hub) {
         params.feed_hub = feed_hub;
       }
@@ -201,13 +188,21 @@
           }
         }
       } else if (activity.type === "comment") {
+        // The post belongs to the subject. The reply URI uses the comment
+        // author's directory and app-level id, just like Post.getCommentUri.
+        const has_id = activity.comment_id != null && /^\d+$/.test(activity.comment_id);
+        const target = has_id ? subject_post_link + "/" + activity.auth_address + "_" + activity.comment_id : subject_post_link;
+        const text = typeof activity.body === "string" ? activity.body.trim() : "";
+        const snippet = text.length > 100 ? text.slice(0, 100) + "…" : text;
         body = [
           h("a.link", { href: activity_user_link, onclick: Page.handleLinkClick }, activity_display_name),
           " " + _("commented on") + " ",
           h("a.link", { href: subject_user_link, onclick: Page.handleLinkClick }, subject_display_name),
           "'s ",
           h("a.link", { href: subject_post_link, onclick: Page.handleLinkClick }, _("post", "comment post")),
-          ": " + activity.body.slice(0, 101)
+          ": ",
+          h("a.link.activity-reply", { href: target, onclick: Page.handleLinkClick },
+            snippet || (has_id ? _("View reply") : _("View post")))
         ];
       } else if (activity.type === "follow") {
         body = [
@@ -244,7 +239,8 @@
         icon = "icon-home";
       }
       back.push(h("div.activity", {
-        key: activity.cert_user_id + "_" + activity.date_added + "_" + activity_group.length,
+        key: JSON.stringify([activity.type, activity.site, activity.auth_address, activity.date_added,
+          activity.subject.hub, activity.subject.auth_address, activity.post_id, activity.comment_id, activity_group.length]),
         title: title,
         classes: { latest: now - activity.date_added < 600 },
         animate_noanim: this.noanim,

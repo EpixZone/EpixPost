@@ -92,8 +92,7 @@
     }
 
     handleKeydown(e) {
-      if (e == null) e = null;
-      if (e.which === 13 && e.ctrlKey && this.attrs.onsubmit && this.attrs.value.trim()) {
+      if (e.which === 13 && e.ctrlKey && this.attrs.onsubmit && this.attrs.value && this.attrs.value.trim()) {
         return this.submit();
       }
     }

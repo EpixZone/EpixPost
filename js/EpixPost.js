@@ -36,6 +36,10 @@
       this.content_bootstrap_started = false;
       this.merged_sites = {};
       this.merged_sites_retry = null;  // Backoff (ms) while the node cannot list them yet
+      this.merged_sites_loaded = false;
+      this.site_info_generation = 0;
+      this.site_info_callbacks = [];
+      this.first_hub_checked = false;
       // Live download of a hub we merged: see noteHubProgress. Cleared by
       // going quiet, so this is how long without an event counts as finished.
       this.HUB_SYNC_IDLE = 15000;
@@ -70,7 +74,7 @@
       this.xid_site = "epix1xauthduuyn63k6kj54jzgp4l8nnjlhrsyaku8c";
       this.cache_time = Time.timestamp();
       this.xid_profiles = {};
-      this.can_go_back = false;
+      this.reply_anchor = null;
       this.on_site_info = new Deferred();
       this.on_local_storage = new Deferred();
       this.on_user_info = new Deferred();
@@ -80,6 +84,7 @@
         this.setLoadingProgress(35, _("Loading your settings..."));
       });
       this.on_local_storage.then(() => {
+        this.maybeDownloadFirstHub();
         this.setLoadingProgress(55, _("Checking your account..."));
         this.checkUser(() => {
           this.on_user_info.resolve();
@@ -116,13 +121,9 @@
       this.content_hubs = new ContentHubs();
       this.content_settings = new ContentSettings();
       this.scrollwatcher = new Scrollwatcher();
-      if (base.href.indexOf("?") === -1) {
-        this.route("");
-      } else {
-        var url = base.href.replace(/.*?\?/, "");
-        this.route(url);
-        this.history_state["url"] = url;
-      }
+      var url = base.href.includes("?") ? base.href.replace(/.*?\?/, "").split("#")[0] : "";
+      this.history_state.url = url;
+      this.route(url);
       this.markLoaded = () => {
         this.log("onloaded");
         this.setLoadingProgress(100, _("Ready!"));
@@ -169,10 +170,11 @@
       }
     }
 
-    route(query) {
+    route(query, commentTop, restoring = false) {
       var changed, content;
+      this.reply_anchor = null;
       this.params = Text.queryParse(query);
-      if (!this.params.urls) {
+      if (!Array.isArray(this.params.urls)) {
         // Query with only key=val pairs (no path part): route to the feed
         this.params.urls = [""];
       }
@@ -182,94 +184,113 @@
       }
       if (this.params.urls[0] === "Create+profile") {
         content = this.content_create_profile;
-      } else if (this.params.urls[0] === "Users" && (content = this.content_users)) {
-
+      } else if (this.params.urls[0] === "Users") {
+        content = this.content_users;
       } else if (this.params.urls[0] === "Hubs") {
         content = this.content_hubs;
         this.content_hubs.need_update = true;
       } else if (this.params.urls[0] === "Settings") {
         content = this.content_settings;
         this.content_settings.need_update = true;
-      } else if (this.params.urls[0] === "ProfileName") {
-        this.content_profile.findUser(this.params.urls[1], (user) => {
-          this.setUrl(user ? user.getLink() : "?Hubs", "replace");
+      } else if (this.params.urls[0] === "ProfileName" && this.params.urls[1]) {
+        const params = this.params;
+        this.on_user_info.then(() => {
+          if (this.params !== params) return;
+          this.content_profile.findUser(params.urls[1], (user) => {
+            if (this.params === params) this.setUrl(user ? user.getLink() : "?Hubs", "replace");
+          });
         });
-      } else if (this.params.urls[0] === "Profile") {
+      } else if (this.params.urls[0] === "Profile" && this.params.urls[1] && this.params.urls[2]) {
         content = this.content_profile;
-        changed = this.content_profile.auth_address !== this.params.urls[2];
+        changed = content.hub !== this.params.urls[1] || content.auth_address !== this.params.urls[2];
         this.content_profile.setUser(this.params.urls[1], this.params.urls[2]).filter(null);
-      } else if (this.params.urls[0] === "Post") {
+      } else if (this.params.urls[0] === "Post" && this.params.urls[1] && this.params.urls[2] && this.params.urls[3]) {
         content = this.content_thread;
-        changed = this.content_thread.setPost(this.params.urls[1], this.params.urls[2], this.params.urls[3], this.params.urls[4]);
+        changed = content.setPost(this.params.urls[1], this.params.urls[2], this.params.urls[3], this.params.urls[4]);
+        if (this.params.urls[4] && !restoring) {
+          this.reply_anchor = {id: this.params.urls[4], top: commentTop};
+          this.on_loaded.then(() => this.positionReply());
+        }
       } else {
         content = this.content_feed;
       }
-      if (content && (this.content !== content || changed)) {
-        if (this.content) {
-          setTimeout(() => {
-            this.content.update();
-          }, 100);
-          this.projector.detach(this.content.render);
-        }
-        this.content = content;
-        this.on_user_info.then(() => {
-          this.projector.replace($("#Content"), this.content.render);
-        });
+      if (!content) return;
+      if (this.content === content && !changed) {
+        // Aliases such as ?Home and the initial empty query reuse a view.
+        this.projector.scheduleRender();
+        return;
       }
+      if (this.content) {
+        if (this.on_user_info.resolved) this.projector.detach(this.content.render);
+        content.need_update = true;
+      }
+      this.content = content;
+      const mount = this.pending_mount = {};
+      this.on_user_info.then(() => {
+        if (mount !== this.pending_mount) return;
+        this.projector.replace($("#Content"), content.render);
+        this.projector.scheduleRender();
+      });
     }
 
-    setUrl(url, mode) {
-      if (mode == null) mode = "push";
+    // An unseeded deep link can finish loading its shell before the reply
+    // arrives. Keep its anchor until the actual comment exists, or we leave.
+    positionReply() {
+      const anchor = this.reply_anchor;
+      if (!anchor || anchor.scheduled) return;
+      anchor.scheduled = true;
+      window.requestAnimationFrame(() => {
+        anchor.scheduled = false;
+        if (this.reply_anchor !== anchor || this.content !== this.content_thread ||
+            this.content.focus_uri !== anchor.id) return;
+        const target = document.getElementById(anchor.id);
+        if (!target || (target.matches && !target.matches(".comment.focused"))) return;
+        this.reply_anchor = null;
+        if (target.focus) target.focus({preventScroll: true});
+        if (anchor.top == null) target.scrollIntoView({block: "center"});
+        else window.scrollBy(0, target.getBoundingClientRect().top - anchor.top);
+      });
+    }
+
+    beginNavigation() {
+      // Each route gets its own completion callbacks. Late responses from a
+      // previous view must not move the reader on the new page.
+      this.on_loaded = new Deferred();
+      this.on_loaded.then(this.markLoaded);
+    }
+
+    setUrl(url, mode = "push", comment) {
       url = url.replace(/.*?\?/, "");
-      this.log("setUrl", this.history_state["url"], "->", url);
-      if (this.history_state["url"] === url) {
+      if (this.history_state.url === url) {
+        if (!comment) window.scroll(window.pageXOffset, 0);
         this.content.update();
         return false;
       }
-      this.history_state["url"] = url;
-      if (mode === "replace") {
-        this.cmd("wrapperReplaceState", [this.history_state, "", url]);
-      } else {
-        this.cmd("wrapperPushState", [this.history_state, "", url]);
-        this.can_go_back = true;
+      const top = comment && comment.getBoundingClientRect().top;
+      const push = mode !== "replace";
+      if (push) {
+        this.history_state.scrollTop = window.pageYOffset;
+        this.cmd("wrapperReplaceState", [this.history_state, null]);
       }
-      this.route(url);
+      this.history_state = {
+        // Absence of a saved offset lets Forward focus a linked reply.
+        url: url,
+        epixPostDepth: (this.history_state.epixPostDepth || 0) + (push ? 1 : 0)
+      };
+      this.cmd(push ? "wrapperPushState" : "wrapperReplaceState", [this.history_state, "", url]);
+      if (!comment) window.scroll(window.pageXOffset, 0);
+      this.beginNavigation();
+      this.route(url, top);
       return false;
     }
 
     handleLinkClick(e) {
-      if (e.which === 2) {
-        return true;
-      } else {
-        return this.navigate(e.currentTarget.search);
-      }
+      if (e.which === 2 || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return true;
+      return this.navigate(e.currentTarget.search);
     }
 
-    // In-app navigation with the scroll/loaded bookkeeping links need; used
-    // by handleLinkClick and by non-anchor click targets (e.g. user cards).
     navigate(url, comment) {
-      this.log("save scrollTop", window.pageYOffset);
-      this.history_state["scrollTop"] = window.pageYOffset;
-      this.cmd("wrapperReplaceState", [this.history_state, null]);
-      const commentTop = comment && comment.getBoundingClientRect().top;
-      if (!comment) window.scroll(window.pageXOffset, 0);
-      this.history_state["scrollTop"] = 0;
-      this.on_loaded.resolved = false;
-      // resolve() consumes the callback list, so re-arm it or body.loaded
-      // (and scrolling) never comes back after an in-app navigation.
-      this.on_loaded.then(this.markLoaded);
-      if (comment) {
-        // The thread is re-mounted and may wait for its post query. Anchor the
-        // selected comment after rendering it, at the position the reader tapped.
-        this.on_loaded.then(() => window.requestAnimationFrame(() => {
-          if (this.content !== this.content_thread || this.content.focus_uri !== comment.id) return;
-          const target = document.getElementById(comment.id);
-          if (target) window.scrollBy(0, target.getBoundingClientRect().top - commentTop);
-        }));
-      }
-      document.body.classList.remove("loaded");
-      this.setUrl(url);
-      return false;
+      return this.setUrl(url, "push", comment);
     }
 
     createUrl(key, val) {
@@ -379,43 +400,80 @@
     }
 
     updateSiteInfo(cb) {
-      if (cb == null) cb = null;
-      var on_site_info = new Deferred();
+      // A grant, reconnect or new hub can supersede a pending refresh. Keep
+      // the callers, but never let an older empty list replace a newer one.
+      if (!this.site_info_callbacks) this.site_info_callbacks = [];
+      if (typeof cb === "function") this.site_info_callbacks.push(cb);
+      var generation = this.site_info_generation = (this.site_info_generation || 0) + 1;
       var identity_generation = this.user_identity_generation;
-      // query_site_info=true so every consumer (hub pills, filter menu,
-      // composer) can resolve hub titles from one cache. Values are truthy
-      // either way, so the seeded-checks all keep working.
-      this.cmd("mergerSiteList", true, (merged_sites) => {
-        if (!merged_sites || typeof merged_sites !== "object" || merged_sites.error) {
-          // The node answers "Not a merger xite" until the xite's own
-          // content.json has landed, and a page booted mid-clone gets exactly
-          // that. Storing the error as the hub list made isHubConnected() false
-          // for good. Keep what we have and ask again shortly, backing off.
-          this.merged_sites_retry = Math.min((this.merged_sites_retry || 1000) * 2, 15000);
-          this.log("Merged site list not ready, retrying in", this.merged_sites_retry, "ms:", merged_sites != null ? merged_sites.error : merged_sites);
-          setTimeout(() => this.updateSiteInfo(cb), this.merged_sites_retry);
-          return;
-        }
-        this.merged_sites_retry = null;
-        this.merged_sites = merged_sites;
-        on_site_info.then(() => {
-          // Featured hubs are suggestions. Only an explicit user action may
-          // download one, after its community labels and filters are checked.
+      this.merged_sites_loaded = false;
+      if (this.merged_sites_timer) clearTimeout(this.merged_sites_timer);
+      var info = new Deferred();
+      this.cmd("mergerSiteList", true, (sites) => {
+        info.then(() => {
+          if (generation !== this.site_info_generation) return;
+          var permitted = this.sitePermissions().includes("Merger:EpixPost");
+          // Until permission is granted the node always rejects mergerSiteList.
+          // The grant itself triggers a new refresh, so don't poll on denial.
+          if (!this.site_info || (permitted && (!sites || typeof sites !== "object" || Array.isArray(sites) || sites.error))) {
+            this.merged_sites_retry = Math.min((this.merged_sites_retry || 1000) * 2, 15000);
+            this.merged_sites_timer = setTimeout(() => this.updateSiteInfo(), this.merged_sites_retry);
+            return;
+          }
+          this.merged_sites_retry = null;
+          this.merged_sites = permitted ? sites : {};
+          this.merged_sites_loaded = permitted;
+          this.maybeDownloadFirstHub();
           if (this.shell && typeof this.shell.refreshRemovalFeeds === "function") this.shell.refreshRemovalFeeds();
-          if (typeof cb === "function") cb(true);
+          // The feed may have queried before this list arrived, with an empty
+          // SQL scope. Refresh it even on the initial, callback-free request.
+          var callbacks = this.site_info_callbacks.splice(0);
+          if (!callbacks.length && this.content) {
+            this.content.update("noanim");
+          }
+          if (this.local_storage && this.site_info.cert_user_id && !this.user?.hub &&
+              Object.keys(this.merged_sites).some((hub) => this.canJoinHub(hub))) this.checkUser();
+          callbacks.forEach((callback) => callback(permitted));
         });
       });
       this.cmd("siteInfo", {}, (site_info) => {
-        // A refresh started before a certificate change must not restore the
-        // old identity after the node has already pushed the new one.
-        if (identity_generation !== this.user_identity_generation) {
-          on_site_info.resolve();
-          return;
+        // Do not restore a previous account after a pushed certificate change.
+        if (generation === this.site_info_generation && identity_generation === this.user_identity_generation
+            && site_info && site_info.address && !site_info.error) {
+          this.address = site_info.address;
+          this.setSiteInfo(site_info);
         }
-        this.address = site_info.address;
-        this.setSiteInfo(site_info);
-        on_site_info.resolve();
+        info.resolve();
       });
+    }
+
+    firstHubAddress() {
+      var defaults = this.site_info?.content?.settings?.default_hubs;
+      return defaults && Object.keys(defaults)[0];
+    }
+
+    // Site info, permission, storage, the local hub list and policy verification
+    // can finish in any order. Recheck the current choices after each async
+    // step, and make just one decision per visit, even if the add fails.
+    maybeDownloadFirstHub() {
+      if (this.first_hub_checked || !this.merged_sites_loaded || !this.local_storage || this.local_storage.error ||
+          !this.sitePermissions().includes("Merger:EpixPost")) return;
+      var settings = this.local_storage.settings;
+      var address = this.firstHubAddress();
+      if (!settings || !address) return;
+      if (Object.keys(this.merged_sites).length || this.hub_downloads.size || settings.hub ||
+          settings.removed_hubs?.[address] || settings.hidden_hubs?.[address]) {
+        this.first_hub_checked = true;
+        return;
+      }
+      if (address === this.address || !PostRemoval.allowed(address)) return;
+      var community = this.content_hubs.community;
+      if (!community.loaded) {
+        if (!community.loading && !community.error) community.load();
+        return;
+      }
+      this.first_hub_checked = true;
+      if (this.content_hubs.canDownload(address)) this.needSite(address);
     }
 
     // Stable callback for RateLimit (it dedupes on function identity):
@@ -430,20 +488,10 @@
     // once it is granted. Shared by the boot prompt and the onboarding card's
     // button so the two paths cannot drift apart.
     requestMergerPermission(cb) {
-      this.cmd("wrapperPermissionAdd", "Merger:EpixPost", () => {
+      this.cmd("wrapperPermissionAdd", ["Merger:EpixPost"], () => {
         // Always re-query: older nodes do not push siteInfo on grant.
         this.updateSiteInfo(() => {
-          if (this.site_info.cert_user_id && !(this.user != null ? this.user.hub : void 0)) {
-            // A certificate was selected before the grant: re-run the user
-            // check so xID profiles get auto-created on the fresh hub data.
-            this.checkUser(() => {
-              if (this.content) {
-                this.content.update();
-              }
-            });
-          } else if (this.content) {
-            this.content.update();
-          }
+          if (this.content) this.content.update();
           if (typeof cb === "function") {
             cb();
           }
@@ -625,6 +673,12 @@
         && Number(site.bad_files || 0) === 0 && Number(site.tasks || 0) === 0);
     }
 
+    // A newly listed manifest alone is not enough to start writing a profile.
+    canJoinHub(address, site = this.merged_sites[address]) {
+      var download = this.hub_downloads && this.hub_downloads.get(address);
+      return PostRemoval.allowed(address) && this.isHubReady(site) && (!download || download.state === "ready");
+    }
+
     getHubDownload(address) {
       var state = this.hub_downloads.get(address);
       return state || { state: this.isHubReady(this.merged_sites[address]) ? "ready" : "idle" };
@@ -689,8 +743,7 @@
       return !!(entry && Date.now() < entry.until);
     }
 
-    // Remember an explicit removal. Profile bootstrap also respects it, even
-    // though featured hubs are no longer downloaded automatically.
+    // A deliberate stop/leave must survive both startup and profile creation.
     setHubRemoved(address, removed) {
       if (!this.local_storage) return;
       var settings = this.local_storage.settings || (this.local_storage.settings = {});
@@ -863,29 +916,17 @@
           return;
         }
         if (res.length > 0) {
-          var user_hubs = {};
-          var user_row;
-          for (var i = 0; i < res.length; i++) {
-            var row = res[i];
-            this.log("Possible site for user", row.site);
-            user_hubs[row.site] = row;
-            if (row.site === row.hub) {
-              user_row = row;
-            }
-          }
-          var settings_hub = this.local_storage != null ? (this.local_storage.settings != null ? this.local_storage.settings.hub : void 0) : void 0;
-          if (settings_hub && user_hubs[settings_hub]) {
-            row = user_hubs[settings_hub];
-            this.log("Force hub", row.site);
-            user_row = row;
-            user_row.hub = row.site;
-          }
-          if (!user_row) {
-            user_row = res[0];
-            user_row.hub = user_row.site;
-            this.log("No exact hub match, using first result", user_row.site);
-          }
-          this.log("Choosen site for user", user_row.site, user_row);
+          const user_hubs = Object.fromEntries(res.map(row => [row.site, row]));
+          // Joining a hub must not move the next post to it just because
+          // the merger index returned that profile last.
+          const featured = Object.keys(site_info.content?.settings?.default_hubs || {});
+          const choices = [this.local_storage?.settings?.hub, this.user?.hub, ...featured];
+          const preferred = choices.find(address => address && Object.hasOwn(user_hubs, address));
+          const matches = res.filter(row => row.site === row.hub);
+          const fallback = (matches.length ? matches : res).map(row => row.site).sort()[0];
+          const user_row = user_hubs[preferred || fallback];
+          user_row.hub = user_row.site;
+          this.log("Chosen site for user", user_row.site);
           var user = new User({ hub: user_row.hub, auth_address: user_dir });
           user.row = user_row;
           this.resolveXidProfiles([auth_address], () => {
@@ -945,9 +986,9 @@
       var settings = (this.local_storage && this.local_storage.settings) || {};
       var removed = settings.removed_hubs || {};
       var chosen = settings.hub;
-      if (chosen && PostRemoval.allowed(chosen) && this.merged_sites[chosen] && !removed[chosen]) default_hub = chosen;
+      if (chosen && this.canJoinHub(chosen) && !removed[chosen]) default_hub = chosen;
       for (var address in ref) {
-        if (!default_hub && PostRemoval.allowed(address) && this.merged_sites[address] && !removed[address]) default_hub = address;
+        if (!default_hub && this.canJoinHub(address) && !removed[address]) default_hub = address;
       }
       if (!default_hub) {
         this.log("Choose and download a hub before creating a profile");
@@ -974,11 +1015,11 @@
           "required": false
         }, (existing) => {
           if (!isCurrent()) return;
-          if (existing) {
+          if (!this.canJoinHub(default_hub) || this.local_storage?.settings?.removed_hubs?.[default_hub] || existing !== null) {
             // No checkUser retry from here: the lookup that sent us here would
             // fail again and loop. Boot finishes unauthenticated and the next
             // one picks the profile up once the database is back.
-            this.log("Profile data already exists, refusing to seed over it");
+            this.log("Profile already exists or hub is no longer ready");
             if (typeof cb === "function") cb(false);
             return;
           }
@@ -1031,14 +1072,19 @@
         this.history_state = Object.assign({}, state, {
           url: typeof state.url === "string" ? state.url : query
         });
-        this.on_loaded.resolved = false;
-        this.on_loaded.then(this.markLoaded);
-        document.body.classList.remove("loaded");
-        window.scroll(window.pageXOffset, this.history_state.scrollTop || 0);
-        this.route(this.history_state.url);
-        // Feed aliases can reuse the current view without route remounting
-        // it. Render once so that view can finish the loading cycle too.
-        this.projector.scheduleRender();
+        this.beginNavigation();
+        const destination = this.history_state;
+        const restore = Number.isFinite(destination.scrollTop);
+        if (restore) {
+          this.on_loaded.then(() => window.requestAnimationFrame(() => {
+            if (this.history_state === destination) window.scroll(window.pageXOffset, destination.scrollTop);
+          }));
+        } else {
+          // A new entry has no saved scroll position. Start at the top,
+          // allowing the reply anchor to take precedence when it renders.
+          window.scroll(window.pageXOffset, 0);
+        }
+        this.route(destination.url, null, restore);
       } else {
         this.log("Unknown command", cmd, params);
       }
@@ -1243,6 +1289,8 @@
         if (full) {
           this.site_info = site_info;
           this.configureRemovalPolicy(site_info);
+          // Featured hubs can arrive after the permission list and policy.
+          this.maybeDownloadFirstHub();
         }
         var has_permission = full ? site_info.settings.permissions.indexOf("Merger:EpixPost") >= 0 : false;
         if (!had_permission && has_permission) {
@@ -1273,16 +1321,18 @@
       if (site_info.event != null ? site_info.event[0] === "file_done" : void 0) {
         var file_name = site_info.event[1];
         ImageDownload.fileDone("merged-EpixPost/" + site_info.address + "/" + file_name);
-        if (file_name.indexOf(site_info.auth_address) !== -1 && (Page.user != null ? Page.user.auth_address : void 0) !== site_info.auth_address) {
+        if (site_info.auth_address && file_name.indexOf(site_info.auth_address) !== -1 && (Page.user != null ? Page.user.auth_address : void 0) !== site_info.auth_address) {
           this.checkUser(() => {
             this.content.update();
           });
         } else if (!this.merged_sites[site_info.address] && site_info.address !== this.address) {
+          // Thousands of files may arrive before the first list comes back.
+          if (!this.merged_sites_loaded) return;
           this.log("New site added:", site_info.address);
           this.updateSiteInfo(() => {
             this.content.update();
           });
-        } else if (file_name.indexOf(site_info.auth_address) !== -1) {
+        } else if (site_info.auth_address && file_name.indexOf(site_info.auth_address) !== -1) {
           this.content.update();
         } else if (!file_name.endsWith("content.json")) {
           // Background sync refresh: no per-row animations (each slide-down
@@ -1295,14 +1345,18 @@
 
     configureRemovalPolicy(site_info) {
       if (!window.RemovalPolicy) return;
-      var generation = this.removal_generation = (this.removal_generation || 0) + 1;
-      window.RemovalPolicy.configure(site_info).then(() => {
-        if (generation !== this.removal_generation) return;
+      // The policy reuses its promise until the checkpoint changes.
+      var pending = window.RemovalPolicy.configure(site_info);
+      if (this.removal_pending === pending) return;
+      this.removal_pending = pending;
+      pending.then(() => {
+        if (this.removal_pending !== pending) return;
         this.hub_adds.forEach((entry) => {
           if (!PostRemoval.allowed(entry.address) && this.isHubDownloadActive(entry)) {
             this.finishHubDownload(entry, "error", PostRemoval.message(PostRemoval.check(entry.address)));
           }
         });
+        this.maybeDownloadFirstHub();
         if (this.shell && typeof this.shell.refreshRemovalFeeds === "function") this.shell.refreshRemovalFeeds();
         if (this.local_storage && this.site_info) this.checkUser();
         if (this.content) this.content.update();

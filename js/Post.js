@@ -16,6 +16,7 @@
       this.getPostUri = this.getPostUri.bind(this);
       this.getCommentUri = this.getCommentUri.bind(this);
       this.handleMoreCommentsClick = this.handleMoreCommentsClick.bind(this);
+      this.handleMoreReplies = this.handleMoreReplies.bind(this);
       this.handleCommentDelete = this.handleCommentDelete.bind(this);
       this.handleCommentSave = this.handleCommentSave.bind(this);
       this.handleCommentSubmit = this.handleCommentSubmit.bind(this);
@@ -45,6 +46,7 @@
         title_submit: _("Reply")
       });
       this.comment_limit = 3;
+      this.thread_limit = 50;
       this.menu = null;
       this.meta = null;
       this.setRow(row);
@@ -53,23 +55,31 @@
     setRow(row) {
       var ref;
       this.row = row;
-      // The user has to exist BEFORE the meta. PostMeta resolves its image
-      // path in its constructor, through `post.user.getPath()`, so building
-      // the meta first threw "Cannot read properties of undefined (reading
-      // 'getPath')" on every post that has meta - which is every post with an
-      // image. That throw lands inside ItemList.sync, so it takes down the
-      // WHOLE feed load rather than one row, and the page sits on
-      // "Loading feed..." for ever.
+      // PostMeta resolves its path through the post author during construction.
       this.user = new User({
         hub: row.site,
         auth_address: row.directory.replace("data/users/", "")
       });
       this.user.row = row;
-      if (this.row.meta) {
-        this.meta = new PostMeta(this, JSON.parse(this.row.meta));
+      // Media metadata comes from peers. A malformed attachment must not
+      // interrupt ItemList.sync or hide the text and discussion.
+      this.meta = null;
+      if (row.meta) {
+        let meta;
+        try {
+          meta = JSON.parse(row.meta);
+        } catch {
+          this.log("Ignoring invalid media metadata", row.key);
+        }
+        if (meta && typeof meta === "object" && !Array.isArray(meta)) {
+          // The first two preview fields are used directly in CSS aspect-ratio.
+          if (typeof meta.img !== "string" || !/^[1-9]\d*,[1-9]\d*,/.test(meta.img)) delete meta.img;
+          if (typeof meta.magnet !== "string") delete meta.magnet;
+          if (meta.img || meta.magnet) this.meta = new PostMeta(this, meta);
+        }
       }
       if (Page.user) {
-        this.liked = Page.user.likes[this.row.key];
+        this.liked = Page.user.likes[this.getPostUri()];
       }
       this.owned = this.user.auth_address === ((ref = Page.user) != null ? ref.auth_address : void 0);
       if (this.owned) {
@@ -172,9 +182,8 @@
     }
 
     handleLikeClick(e) {
-      var post_uri, ref, site;
+      var site = this.row.site, post_uri = this.getPostUri();
       this.submitting_like = true;
-      ref = this.row.key.split("-"), site = ref[0], post_uri = ref[1];
       if (Page.user.likes[post_uri]) {
         Page.user.dislike(site, post_uri, () => {
           this.submitting_like = false;
@@ -190,16 +199,14 @@
     }
 
     handleCommentClick() {
-      if (this.field_comment.node && (this.commenting || this.isThreadMode())) {
+      if (this.field_comment.node && this.field_comment.node.isConnected) {
         this.field_comment.node.focus();
       } else {
         this.commenting = true;
         Page.projector.scheduleRender();
-        setTimeout((() => {
-          if (this.field_comment.node) {
-            return this.field_comment.node.focus();
-          }
-        }), 600);
+        window.requestAnimationFrame(() => {
+          if (this.field_comment.node) this.field_comment.node.focus();
+        });
       }
       return false;
     }
@@ -218,23 +225,25 @@
     // publish outcome lands on the row instead of only as a late toast.
     submitComment(field, reply_to, cb) {
       var body = field.attrs.value;
-      if (!body || !body.trim()) {
+      if (field.loading || !body || !body.trim()) {
         return;
       }
-      var timer_loading = setTimeout(() => {
-        field.loading = true;
-      }, 100);
-      var ref = this.row.key.split("-"), site = ref[0], post_uri = ref[1];
+      // Lock immediately so a second tap or Ctrl+Enter cannot send twice.
+      field.loading = true;
+      var site = this.row.site, post_uri = this.getPostUri();
       var pending = null;
-      Page.user.comment(site, post_uri, body, (res, row) => {
-        clearTimeout(timer_loading);
+      const user = Page.user;
+      user.comment(site, post_uri, body, (res, row) => {
         field.loading = false;
         // A failed write comes back as {error}; only "ok" is a success.
         // (AnonUser answers false after its own "you need a profile" note.)
         var ok = res === "ok";
         if (ok) {
           field.setValue("");
-          pending = this.addPendingComment(row, reply_to);
+          // A profile switch can complete while the write is in flight.
+          if (Page.user && Page.user.auth_address === user.auth_address) {
+            pending = this.addPendingComment(row, reply_to);
+          }
         } else if (res && res.error) {
           Page.cmd("wrapperNotification", ["error", _("Could not save your reply:") + " " + res.error]);
         }
@@ -242,7 +251,7 @@
           cb(ok);
         }
         Page.projector.scheduleRender();
-        this.follow();
+        if (pending) this.follow();
       }, reply_to, (res_publish) => {
         if (pending) {
           this.setPublishState(pending.uri, res_publish === "ok" ? "published" : "failed");
@@ -254,6 +263,7 @@
       var uri = Page.user.getDirectory() + "_" + row.comment_id;
       var pending = {
         uri: uri,
+        author: Page.user.getDisplayName(),
         body: row.body,
         reply_to: reply_to || null,
         date_added: row.date_added,
@@ -375,7 +385,7 @@
     // An edit is a new signed version of the same comment (the merge picks the
     // causally-latest); it can never touch any other comment.
     handleCommentSave(comment_id, body, cb) {
-      return Page.user.editComment(comment_id, { body: body }, cb);
+      return Page.user.editComment(comment_id, { body: body }, cb, this.row.site);
     }
 
     // A delete is a signed tombstone, NOT a splice: absence is not deletion on
@@ -384,7 +394,7 @@
       return Page.user.editComment(comment_id, { deleted: true }, (res) => {
         cb(res);
         return this.unfollow();
-      });
+      }, this.row.site);
     }
 
     handleMoreCommentsClick() {
@@ -416,104 +426,88 @@
       return comment.directory.replace("data/users/", "") + "_" + comment.comment_id;
     }
 
-    // Build the reply tree from this.row.comments. reply_to is user
-    // controlled, so it needs to be treated as hostile: replies whose parent
-    // is not in the fetched set degrade to top level, and comments only
-    // reachable through a reply cycle get promoted to top level too.
+    // Store each branch as a contiguous span in reading order. Its size
+    // gives us both the reply count and a way to skip a collapsed branch.
+    // No recursion or unbounded DOM nesting, even for a very deep thread.
     buildCommentTree() {
-      var comment, comments, i, parent_uri, uri;
-      comments = (this.row.comments || []).filter((comment) => PostRemoval.allowedRow(comment));
-      var sorted = comments.slice().sort(function(a, b) {
-        return a.date_added - b.date_added;
-      });
-      var by_uri = {};
-      for (i = 0; i < sorted.length; i++) {
-        by_uri[this.getCommentUri(sorted[i])] = sorted[i];
-      }
-      var children = {};
-      var top = [];
-      for (i = 0; i < sorted.length; i++) {
-        comment = sorted[i];
-        uri = this.getCommentUri(comment);
-        parent_uri = comment.reply_to;
-        if (parent_uri && parent_uri !== uri && by_uri[parent_uri]) {
-          if (!children[parent_uri]) {
-            children[parent_uri] = [];
-          }
-          children[parent_uri].push(comment);
-        } else {
+      const sorted = (this.row.comments || []).filter((comment) =>
+        comment && typeof comment.directory === "string" && comment.comment_id != null && PostRemoval.allowedRow(comment)
+      ).sort((a, b) => a.date_added - b.date_added);
+      const rows = new Map();
+      for (const comment of sorted) rows.set(this.getCommentUri(comment), comment);
+
+      const children = new Map();
+      const top = [];
+      for (const [uri, comment] of rows) {
+        const parent = comment.reply_to;
+        if (parent === uri || !rows.has(parent)) {
           top.push(comment);
+        } else {
+          if (!children.has(parent)) children.set(parent, []);
+          children.get(parent).push(comment);
         }
       }
-      // Mark everything reachable from the top level, then promote the rest
-      var reachable = {};
-      var markReachable = function(getUri, start) {
-        var queue = start.slice();
-        while (queue.length) {
-          var item = queue.shift();
-          var item_uri = getUri(item);
-          if (reachable[item_uri]) {
-            continue;
-          }
-          reachable[item_uri] = true;
-          if (children[item_uri]) {
-            queue = queue.concat(children[item_uri]);
+
+      const by_uri = Object.create(null), order = [];
+      const visit = (root) => {
+        const stack = [{ comment: root, parent: null, depth: 0 }];
+        while (stack.length) {
+          const entry = stack.pop();
+          const uri = this.getCommentUri(entry.comment);
+          if (by_uri[uri]) continue;
+          entry.uri = uri;
+          entry.start = order.length;
+          entry.size = 1;
+          by_uri[uri] = entry;
+          order.push(entry);
+          const replies = children.get(uri) || [];
+          for (let i = replies.length - 1; i >= 0; i--) {
+            stack.push({ comment: replies[i], parent: entry, depth: entry.depth + 1 });
           }
         }
       };
-      markReachable(this.getCommentUri, top);
-      for (i = 0; i < sorted.length; i++) {
-        comment = sorted[i];
-        uri = this.getCommentUri(comment);
-        if (!reachable[uri]) {
-          top.push(comment);
-          markReachable(this.getCommentUri, [comment]);
-        }
+      top.forEach(visit);
+      // reply_to comes from peers. Break a cycle by promoting an otherwise
+      // unreachable row and visit each URI once, even with duplicate records.
+      for (const [uri, comment] of rows) {
+        if (by_uri[uri]) continue;
+        top.push(comment);
+        visit(comment);
       }
-      return {by_uri: by_uri, children: children, top: top};
+      for (let i = order.length - 1; i >= 0; i--) {
+        const entry = order[i];
+        if (entry.parent) entry.parent.size += entry.size;
+      }
+      return { by_uri, top, order };
     }
 
-    countReplies(uri, tree, visited) {
-      if (visited == null) {
-        visited = {};
-      }
-      var replies = tree.children[uri];
-      if (!replies) {
-        return 0;
-      }
-      var count = 0;
-      for (var i = 0; i < replies.length; i++) {
-        var child_uri = this.getCommentUri(replies[i]);
-        if (visited[child_uri]) {
-          continue;
-        }
-        visited[child_uri] = true;
-        count += 1 + this.countReplies(child_uri, tree, visited);
-      }
-      return count;
+    handleMoreReplies() {
+      this.thread_limit += 50;
+      Page.projector.scheduleRender();
     }
 
-    // Ancestor chain of a comment (root first); the visited guard stops
-    // reply_to cycles.
-    getAncestors(comment_uri, tree) {
-      var ancestors = [];
-      var visited = {};
-      visited[comment_uri] = true;
-      var comment = tree.by_uri[comment_uri];
-      var parent_uri = comment ? comment.reply_to : null;
-      while (parent_uri && tree.by_uri[parent_uri] && !visited[parent_uri]) {
-        visited[parent_uri] = true;
-        ancestors.unshift(tree.by_uri[parent_uri]);
-        parent_uri = tree.by_uri[parent_uri].reply_to;
-      }
-      return ancestors;
+    handleParentClick(e) {
+      if (e.which === 2 || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return true;
+      const target = document.getElementById(e.currentTarget.getAttribute("data-parent"));
+      if (!target) return Page.handleLinkClick(e);
+      target.focus({ preventScroll: true });
+      target.scrollIntoView({ block: "center" });
+      return false;
     }
 
     // Per-comment UI state (inline reply composer + stable event handlers;
     // maquette requires handler identity to stay stable between renders).
     getCommentState(uri) {
       if (!this.comment_states[uri]) {
-        var state = {open: false};
+        var state = {open: false, collapsed: false, context_limit: 1};
+        state.toggleReplies = () => {
+          state.collapsed = !state.collapsed;
+          Page.projector.scheduleRender();
+        };
+        state.toggleContext = () => {
+          state.context_limit = state.context_limit >= state.context_depth ? 1 : state.context_limit + 20;
+          Page.projector.scheduleRender();
+        };
         state.field = new Autosize({
           placeholder: _("Post your reply"),
           onsubmit: () => {
@@ -523,14 +517,12 @@
         });
         state.handleReplyClick = () => {
           state.open = !state.open;
-          if (state.open) {
-            setTimeout((function() {
-              if (state.field.node) {
-                return state.field.node.focus();
-              }
-            }), 100);
-          }
           Page.projector.scheduleRender();
+          if (state.open) {
+            window.requestAnimationFrame(() => {
+              if (state.open && state.field.node) state.field.node.focus();
+            });
+          }
           return false;
         };
         state.handleBodyClick = (e) => {
@@ -560,6 +552,7 @@
       this.submitComment(state.field, uri, function(ok) {
         if (ok) {
           state.open = false;
+          state.collapsed = false;
         }
       });
     }
@@ -646,36 +639,41 @@
           follows["Post follow"] = ["SELECT\n \"comment\" AS type,\n comment.date_added AS date_added,\n \"a followed post\" AS title,\n '@' || user_name || ': ' || comment.body AS body,\n '?Post/' || json.site || '/' || REPLACE(post_uri, '_', '/') AS url\nFROM comment\nLEFT JOIN json USING (json_id)\nWHERE post_uri IN (:params)", []];
         }
         followed_uris = follows["Post follow"][1];
+        if (followed_uris.includes(this.getPostUri())) return;
         followed_uris.push(this.getPostUri());
         return Page.cmd("feedFollow", [follows]);
       });
     }
 
-    // One comment row. opts: show_chip (reply count chip linking to the
-    // comment's focus view), nested (one level deep in thread view),
-    // connector (ancestor chain), focused (highlighted target comment).
+    // Feed cards link to the branch. In the thread its replies can be
+    // collapsed in place, keeping the reader's position and any drafts.
     renderComment(comment, tree, opts) {
       if (!PostRemoval.allowedRow(comment)) return null;
       if (opts == null) {
         opts = {};
       }
-      var ref, ref1, ref2, ref3;
+      var ref1, ref2, ref3;
       var uri = this.getCommentUri(comment);
       var state = this.getCommentState(uri);
       // May be created before the language file loads: re-resolve on render
       state.field.attrs.placeholder = _("Post your reply");
       state.field.attrs.title_submit = _("Reply");
-      var noanim = this.isNoanim();
+      var noanim = this.isNoanim() || this.isThreadMode();
       var user_address = comment.directory.replace("data/users/", "");
-      var owned = user_address === ((ref = Page.user) != null ? ref.auth_address : void 0);
-      var user_link = "?Profile/" + comment.hub + "/" + user_address + "/" + comment.cert_user_id;
+      var owned = Page.user && (user_address === Page.user.auth_address ||
+        (Page.user.getDirectory && user_address === Page.user.getDirectory()));
+      var user_link = "?Profile/" + (comment.hub || comment.site || this.row.site) + "/" + user_address + "/" + (comment.cert_user_id || "");
       var display_name = Page.getXidDisplayName(user_address, comment.user_name);
       var focus_href = this.getCommentLink(uri);
-      var reply_count = opts.show_chip ? this.countReplies(uri, tree) : 0;
+      const entry = tree.by_uri && tree.by_uri[uri];
+      const reply_count = entry ? entry.size - 1 : 0;
+      const toggle_label = (state.collapsed ? _("Show replies") : _("Hide replies")) + " (" + reply_count + ")";
+      const parent = opts.parent && opts.parent.comment;
+      const parent_name = parent && Page.getXidDisplayName(parent.directory.replace("data/users/", ""), parent.user_name);
       var body_tag;
       if (owned) {
         body_tag = this.getEditableComment(uri).render(comment.body);
-      } else if (((ref1 = comment.body) != null ? ref1.length : void 0) > 5000) {
+      } else if (!opts.focused && ((ref1 = comment.body) != null ? ref1.length : void 0) > 5000) {
         body_tag = h("div.body.maxheight", {
           innerHTML: Text.renderMarked(comment.body),
           afterCreate: Maxheight.apply
@@ -688,13 +686,15 @@
       return h("div.comment", {
         id: uri,
         key: uri,
+        tabindex: "-1",
+        "data-depth": String(Math.min(3, opts.depth || 0)),
         animate_scrollfix: true,
         animate_noanim: noanim,
         enterAnimation: Animation.slideDown,
         exitAnimation: Animation.slideUp,
         classes: {
           focused: !!opts.focused,
-          nested: !!opts.nested,
+          nested: !!opts.depth,
           "in-chain": !!opts.connector
         }
       }, [
@@ -711,6 +711,10 @@
             title: Time.date(comment.date_added, "long"),
             onclick: Page.handleLinkClick
           }, Time.since(comment.date_added)), h("div.comment-actions", [
+            opts.branch && reply_count ? h("button.replies-toggle", {
+              type: "button", title: toggle_label, "aria-label": toggle_label,
+              "aria-expanded": String(!state.collapsed), onclick: state.toggleReplies
+            }, String(reply_count)) : void 0,
             h("a.like.link", {
               classes: {
                 active: !!((ref2 = Page.user) != null ? ref2.comment_likes[uri] : void 0),
@@ -729,10 +733,16 @@
             ]),
             h("a.icon.icon-reply", {
               href: "#Reply",
+              "aria-expanded": String(state.open),
               onclick: state.handleReplyClick
-            }, _("Reply"))
+            }, state.open ? _("Cancel") : _("Reply"))
           ])
         ]),
+        parent ? h("a.reply-parent", {
+          href: this.getCommentLink(opts.parent.uri),
+          "data-parent": opts.parent.uri, title: _("Go to parent reply"),
+          onclick: this.handleParentClick
+        }, _("Replying to") + " @" + parent_name) : void 0,
         h("div.comment-body-wrap", {
           onclick: state.handleBodyClick,
           classes: {
@@ -763,7 +773,7 @@
         opts = {};
       }
       var noanim = this.isNoanim();
-      var display_name = Page.user ? Page.user.getDisplayName() : "";
+      var display_name = pending.author || "";
       var status;
       if (pending.indexed) {
         status = this.publish_states[pending.uri] || "published";
@@ -829,9 +839,8 @@
 
     // Feed card: top level comments only (newest first, capped), each with a
     // reply count chip that jumps into the thread view.
-    renderComments() {
+    renderComments(tree = this.buildCommentTree()) {
       var noanim = this.isNoanim();
-      var tree = this.buildCommentTree();
       var top_desc = tree.top.slice().reverse();
       var visible = {};
       var shown = top_desc.slice(0, this.comment_limit);
@@ -871,85 +880,64 @@
       ]);
     }
 
-    // Thread view. Without a focused comment: direct replies with one level
-    // of nested replies inline, deeper branches behind "View replies (N)".
-    // With a focused comment: tappable ancestor chain, the highlighted
-    // comment, then its direct replies.
-    renderThreadComments() {
-      var tree = this.buildCommentTree();
-      var focus_uri = this.item_list ? this.item_list.focus_uri : null;
-      var parts = [];
-      var visible = {};
-      var i, j, uri;
-      if (focus_uri && tree.by_uri[focus_uri]) {
-        var chain = this.getAncestors(focus_uri, tree).concat([tree.by_uri[focus_uri]], tree.children[focus_uri] || []);
-        for (i = 0; i < chain.length; i++) {
-          visible[this.getCommentUri(chain[i])] = true;
+    renderThreadComments(tree = this.buildCommentTree()) {
+      const focus_uri = this.item_list.focus_uri;
+      const focus = focus_uri && tree.by_uri[focus_uri];
+      const parts = [], context = [], branches = [];
+      const visible = Object.create(null);
+
+      // Deep links keep the immediate parent in view. Earlier replies can
+      // be read inline without travelling back through a stack of pages.
+      if (focus && focus.parent) {
+        const state = this.getCommentState(focus.uri);
+        state.context_depth = focus.depth;
+        if (focus.depth > 1) {
+          const remaining = focus.depth - state.context_limit;
+          parts.push(h("button.thread-context-toggle", {
+            key: "context_" + focus.uri, type: "button",
+            "aria-expanded": String(state.context_limit > 1), onclick: state.toggleContext
+          }, remaining > 0 ? _("Show earlier replies") + " (" + remaining + ")" : _("Hide earlier replies")));
         }
-      } else {
-        for (i = 0; i < tree.top.length; i++) {
-          uri = this.getCommentUri(tree.top[i]);
-          visible[uri] = true;
-          var kids = tree.children[uri] || [];
-          for (j = 0; j < kids.length; j++) {
-            visible[this.getCommentUri(kids[j])] = true;
-          }
+        for (let entry = focus.parent; entry && context.length < state.context_limit; entry = entry.parent) {
+          context.push(entry);
+          visible[entry.uri] = true;
         }
+        context.reverse();
+      } else if (focus_uri && !focus) {
+        parts.push(h("p.thread-unavailable", { role: "status" }, _("This reply is unavailable. Showing all replies.")));
+      }
+
+      let index = focus ? focus.start : 0;
+      const end = focus ? index + focus.size : tree.order.length;
+      for (let shown = 0; index < end && shown < this.thread_limit; shown++) {
+        const entry = tree.order[index];
+        if (!entry.parent || entry === focus) branches.push([]);
+        branches[branches.length - 1].push(entry);
+        visible[entry.uri] = true;
+        index += this.getCommentState(entry.uri).collapsed ? entry.size : 1;
       }
       this.settlePendingComments(tree, visible);
-      if (focus_uri && tree.by_uri[focus_uri]) {
-        // Build the ancestor chain as a CASCADE, each comment one step in
-        // from the one it answers, the way a threaded forum reads.
-        //
-        // It used to render as two flat blocks: every ancestor together in
-        // one indented box, then the focused comment flush left underneath.
-        // That put the reply LESS far in than the comment it was replying to,
-        // so the conversation appeared to run backwards, and a chain three
-        // deep showed no structure at all because every ancestor sat at the
-        // same depth.
-        //
-        // Assembled innermost-first: start with the focused comment and its
-        // replies, then wrap it in one `.thread-chain` per ancestor, walking
-        // outwards. Each wrapper draws the indent and the line down the left.
-        var ancestors = this.getAncestors(focus_uri, tree);
-        var replies = tree.children[focus_uri] || [];
-        var node = [
-          this.renderComment(tree.by_uri[focus_uri], tree, {focused: true}),
-          replies.length ? h("div.thread-chain.thread-replies", {
-            key: "replies_" + focus_uri
-          }, replies.map((comment) => {
-            return this.renderComment(comment, tree, {show_chip: true, nested: true});
-          })) : void 0
-        ];
-        for (i = ancestors.length - 1; i >= 0; i--) {
-          node = [
-            this.renderComment(ancestors[i], tree, {connector: true}),
-            h("div.thread-chain", {
-              key: "chain_" + this.getCommentUri(ancestors[i])
-            }, node)
-          ];
-        }
-        parts.push(h("div.thread-root", {key: "root_" + focus_uri}, node));
-      } else {
-        parts = tree.top.map((comment) => {
-          var uri = this.getCommentUri(comment);
-          var kids = tree.children[uri] || [];
-          return h("div.thread-branch", {
-            key: "branch_" + uri
-          }, [
-            this.renderComment(comment, tree, {}),
-            kids.length ? h("div.comment-children", kids.map((kid) => {
-              return this.renderComment(kid, tree, {show_chip: true, nested: true});
-            })) : void 0
-          ]);
-        });
+
+      for (const entry of context) {
+        parts.push(this.renderComment(entry.comment, tree, {
+          connector: true, parent: entry.parent && visible[entry.parent.uri] ? entry.parent : null
+        }));
       }
-      // Oldest first here, so a pending top-level comment goes at the end;
-      // pending replies render inside their parent (renderPendingReplies).
-      parts = parts.concat(this.getPendingReplies(null).map((pending) => {
-        return this.renderPendingComment(pending);
-      }));
-      return parts;
+      for (const branch of branches) {
+        parts.push(h("div.thread-branch", { key: "branch_" + branch[0].uri }, branch.map((entry) =>
+          this.renderComment(entry.comment, tree, {
+            branch: true, focused: entry === focus, parent: entry.parent,
+            depth: entry.depth - (focus ? focus.depth : 0)
+          })
+        )));
+      }
+      if (index < end) {
+        parts.push(h("button.thread-more", {
+          type: "button", onclick: this.handleMoreReplies
+        }, _("Show more replies")));
+      }
+      const pending = this.getPendingReplies(null).map((row) => this.renderPendingComment(row));
+      return focus ? pending.concat(parts) : parts.concat(pending);
     }
 
     handleHubPillClick(e) {
@@ -1012,10 +1000,10 @@
       ]);
     }
 
-    renderActions() {
-      var ref, ref1, ref2;
-      var post_uri = this.row.key.split("-")[1];
-      var reply_count = (ref = this.row.comments) != null ? ref.length : 0;
+    renderActions(tree = this.buildCommentTree()) {
+      var ref1, ref2;
+      var post_uri = this.getPostUri();
+      var reply_count = tree.order.length;
       return h("div.actions", [
         h("span.action-reply", [
           h("a.icon.icon-comment.link", {
@@ -1056,10 +1044,11 @@
     render() {
       if (!PostRemoval.allowedRow(this.row)) return null;
       var ref;
-      var noanim = this.isNoanim();
       var thread_mode = this.isThreadMode();
+      var noanim = this.isNoanim() || thread_mode;
+      const tree = this.buildCommentTree();
       // May be constructed before the language file loads: re-resolve on render
-      this.field_comment.attrs.placeholder = _("Post your reply");
+      this.field_comment.attrs.placeholder = thread_mode && this.item_list.focus_uri ? _("Reply to the post") : _("Post your reply");
       this.field_comment.attrs.title_submit = _("Reply");
       return h("div.post", {
         key: this.row.key,
@@ -1085,11 +1074,11 @@
           afterUpdate: Maxheight.apply
         }),
         this.meta ? this.meta.render() : void 0,
-        this.renderActions(),
+        this.renderActions(tree),
         thread_mode ? h("div.comment-list.thread", [
-          h("div.comment-create", this.field_comment.render()),
-          this.renderThreadComments()
-        ]) : this.renderComments()
+          !this.item_list.focus_uri || this.commenting ? h("div.comment-create", this.field_comment.render()) : void 0,
+          this.renderThreadComments(tree)
+        ]) : this.renderComments(tree)
       ]);
     }
   }

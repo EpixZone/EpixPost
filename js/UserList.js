@@ -4,109 +4,137 @@
     constructor(type) {
       this.type = type != null ? type : "new";
       this.render = this.render.bind(this);
+      this.handleRetryClick = this.handleRetryClick.bind(this);
       this.item_list = new ItemList(User, "key");
       this.users = this.item_list.items;
       this.need_update = true;
       this.limit = 5;
       this.followed_by = null;
-      this.search = null;
+      this.search = "";
+      this.loading = false;
+      this.has_more = false;
+      this.query_failed = false;
+      this.query_rows = null;
+      this.scope = null;
+    }
+
+    handleRetryClick() {
+      this.need_update = true;
+      Page.projector.scheduleRender();
+      return false;
     }
 
     update() {
-      var params, query, search_where;
-      this.loading = true;
-      params = {};
-      if (this.search) {
-        search_where = "AND (json.user_name LIKE :search_like OR json.cert_user_id LIKE :search_like)";
-        params["search_like"] = "%" + this.search + "%";
-      } else {
-        search_where = "";
+      this.need_update = false;
+      if (this.query_rows) this.query_rows.cancel();
+      clearTimeout(this.search_timer);
+      this.query_failed = false;
+      const followed = this.followed_by && this.followed_by.row;
+      const owner = this.suggestion_owner = this.type === "suggested" ? Page.user.auth_address : null;
+      const scope = JSON.stringify([this.search, owner, followed && followed.json_id]);
+      const changed = this.scope !== scope;
+      if (changed) {
+        this.scope = scope;
+        this.item_list.sync([]);
+        this.has_more = false;
       }
+      let query;
+      const params = {};
+      const sources = PostRemoval.sqlScope("json.site");
       if (this.followed_by) {
-        query = "SELECT json.user_name, follow.*, json.cert_user_id AS json_cert_user_id, json.directory AS json_directory, json.site AS json_site, json.hub AS json_hub, json.avatar AS json_avatar\nFROM follow\nLEFT JOIN json ON (json.directory = 'data/users/' || follow.auth_address AND json.file_name = 'data.json')\nWHERE\n follow.json_id = " + this.followed_by.row.json_id + " AND json.json_id IS NOT NULL AND\n follow.date_added < " + (Time.timestamp() + 120) + "\nORDER BY date_added DESC\nLIMIT " + this.limit;
-      } else if (this.type === "suggested") {
-        var followed_user_addresses = Object.keys(Page.user.followed_users).map(function(key) {
-          return key.replace(/.*\//, "");
-        });
-        var followed_user_directories = followed_user_addresses.map(function(key) {
-          return "data/users/" + key;
-        });
-        if (!followed_user_addresses.length) {
+        if (!followed || followed.json_id == null) {
+          this.loading = false;
           return;
         }
-        query = "SELECT\n COUNT(DISTINCT(json.directory)) AS num,\n GROUP_CONCAT(DISTINCT(json.user_name)) AS followed_by,\n follow.*,\n json_suggested.avatar\nFROM follow\n LEFT JOIN json USING (json_id)\n LEFT JOIN json AS json_suggested ON (json_suggested.directory = 'data/users/' || follow.auth_address AND json_suggested.avatar IS NOT NULL)\nWHERE\n json.directory IN " + (Text.sqlIn(followed_user_directories)) + " AND\n auth_address NOT IN " + (Text.sqlIn(followed_user_addresses)) + " AND\n auth_address != '" + Page.user.auth_address + "' AND\n date_added < " + (Time.timestamp() + 120) + "\nGROUP BY follow.auth_address\nORDER BY num DESC\nLIMIT " + this.limit;
+        params.profile_id = followed.json_id;
+        query = "SELECT follow.*, json.cert_user_id AS json_cert_user_id, json.directory AS json_directory, json.site AS json_site, json.avatar AS avatar " +
+          "FROM follow JOIN json ON (json.directory = 'data/users/' || follow.auth_address AND json.file_name = 'data.json' AND json.site = follow.hub) " +
+          "WHERE follow.json_id = :profile_id AND " + sources + " AND follow.date_added < " + (Time.timestamp() + 120) +
+          " ORDER BY follow.date_added DESC";
+      } else if (this.type === "suggested") {
+        const addresses = Object.keys(Page.user.followed_users || {}).map(key => key.replace(/.*\//, ""));
+        if (!addresses.length) {
+          this.item_list.sync([]);
+          this.has_more = this.loading = false;
+          return;
+        }
+        params.directories = addresses.map(address => "data/users/" + address);
+        params.excluded = owner ? addresses.concat(owner) : addresses;
+        query = "SELECT COUNT(DISTINCT json.directory) AS num, GROUP_CONCAT(DISTINCT json.user_name) AS followed_by, follow.*, json_suggested.avatar " +
+          "FROM follow JOIN json USING (json_id) " +
+          "LEFT JOIN json AS json_suggested ON (json_suggested.directory = 'data/users/' || follow.auth_address AND json_suggested.site = follow.hub AND json_suggested.file_name = 'data.json') " +
+          "WHERE " + sources + " AND json.directory IN :directories AND follow.auth_address NOT IN :excluded " +
+          "AND follow.date_added < " + (Time.timestamp() + 120) +
+          " GROUP BY follow.auth_address ORDER BY num DESC, follow.auth_address";
       } else if (this.type === "active") {
-        query = "SELECT\n json.*,\n json.site AS json_site,\n json.directory AS json_directory,\n json.file_name AS json_file_name,\n json.cert_user_id AS json_cert_user_id,\n json.hub AS json_hub,\n json.user_name AS json_user_name,\n json.avatar AS json_avatar,\n COUNT(*) AS posts\nFROM\n post LEFT JOIN json USING (json_id)\nWHERE\n post.date_added > " + (Time.timestamp() - 60 * 60 * 24 * 7) + "\nGROUP BY json_id\nORDER BY posts DESC\nLIMIT " + this.limit;
+        query = "SELECT json.*, COUNT(*) AS posts FROM post JOIN json USING (json_id) " +
+          "WHERE " + sources + " AND post.date_added > " + (Time.timestamp() - 60 * 60 * 24 * 7) +
+          " AND post.date_added < " + (Time.timestamp() + 120) +
+          " GROUP BY json.json_id ORDER BY posts DESC, json.json_id DESC";
       } else {
-        query = "SELECT\n json.*,\n json.site AS json_site,\n json.directory AS json_directory,\n json.file_name AS json_file_name,\n json.cert_user_id AS json_cert_user_id,\n json.hub AS json_hub,\n json.user_name AS json_user_name,\n json.avatar AS json_avatar,\n (SELECT COUNT(*) FROM post WHERE post.json_id = json.json_id) AS posts\nFROM\n json\nWHERE\n json.file_name = 'data.json' AND json.directory LIKE 'data/users/%'\n " + search_where + "\nORDER BY posts DESC\nLIMIT " + this.limit;
+        query = "SELECT json.* FROM json WHERE json.file_name = 'data.json' AND json.directory LIKE 'data/users/%' AND " + sources;
+        if (this.search) {
+          query += " AND (json.user_name LIKE :search_like OR json.cert_user_id LIKE :search_like OR SUBSTR(json.directory, 12) LIKE :search_like)";
+          params.search_like = "%" + this.search + "%";
+        }
+        query += " ORDER BY json.json_id DESC";
       }
-      return Page.cmd("dbQuery", [query, params], (rows) => {
-        var all_addresses, followed_by_displayed, key, row, rows_by_user, user_rows, val;
-        rows_by_user = {};
-        followed_by_displayed = {};
-        all_addresses = [];
-        for (var i = 0, len = rows.length; i < len; i++) {
-          row = rows[i];
-          if (row.json_cert_user_id) {
-            row.cert_user_id = row.json_cert_user_id;
-            row.auth_address = row.json_directory.replace("data/users/", "");
+      this.loading = true;
+      const limit = this.limit;
+      query += " LIMIT " + (limit + 1);
+      const queries = this.query_rows = new QueryRows(() => {
+        this.loading = false;
+        this.query_failed = true;
+        Page.projector.scheduleRender();
+      });
+      const current = () => !queries.cancelled && !this.need_update && (this.type !== "suggested" || owner === Page.user.auth_address);
+      const run = () => queries.run([query, params], (rows) => {
+        if (!current()) return;
+        const users = new Map();
+        const displayed = new Set();
+        for (const row of rows.slice(0, limit)) {
+          if (!row || typeof row !== "object") continue;
+          const directory = row.json_directory || row.directory;
+          if (typeof directory === "string" && directory.startsWith("data/users/")) {
+            row.auth_address = directory.slice("data/users/".length);
           }
-          if (!row.auth_address) {
-            continue;
-          }
-          if (row.followed_by) {
-            row.followed_by = (row.followed_by.split(",").filter(function(username) {
-              return !followed_by_displayed[username];
-            }))[0];
-            followed_by_displayed[row.followed_by] = true;
-          }
+          if (row.json_cert_user_id) row.cert_user_id = row.json_cert_user_id;
+          row.hub = row.hub || row.json_site || row.site;
+          if (typeof row.auth_address !== "string" || !row.auth_address || typeof row.hub !== "string" || !PostRemoval.allowed(row.hub)) continue;
           row.key = row.hub + "/" + row.auth_address;
-          if (!rows_by_user[row.hub + row.auth_address]) {
-            rows_by_user[row.hub + row.auth_address] = row;
+          if (users.has(row.key)) continue;
+          if (typeof row.followed_by === "string") {
+            row.followed_by = row.followed_by.split(",").find(name => !displayed.has(name));
+            displayed.add(row.followed_by);
           }
-          if (row.auth_address) {
-            all_addresses.push(row.auth_address);
-          }
+          users.set(row.key, row);
         }
-        user_rows = [];
-        for (key in rows_by_user) {
-          val = rows_by_user[key];
-          user_rows.push(val);
-        }
-        return Page.resolveXidProfiles(all_addresses, () => {
+        const user_rows = Array.from(users.values());
+        Page.resolveXidProfiles(user_rows.map(row => row.auth_address), () => {
+          if (!current()) return;
           this.item_list.sync(user_rows);
+          this.has_more = rows.length > limit;
           this.loading = false;
-          return Page.projector.scheduleRender();
+          Page.projector.scheduleRender();
         });
       });
+      // Only delay typed searches. Clearing the input immediately restores
+      // the directory, and a newer query cancels both retries and enrichment.
+      if (this.search && changed) this.search_timer = setTimeout(run, this.search.length < 3 ? 400 : 200);
+      else run();
     }
 
     render(type) {
-      var classname;
-      if (type == null) {
-        type = "normal";
-      }
-      if (this.need_update) {
-        this.need_update = false;
-        setTimeout(() => {
-          return this.update();
-        }, 100);
-      }
-      if (!this.users.length) {
-        return null;
-      }
-      // "grid" gets its own class (.users.grid card grid); other callers pass
-      // a class suffix directly (".gray") or the plain list default.
-      if (type === "grid") {
-        classname = ".grid";
-      } else {
-        classname = type;
-      }
+      if (type == null) type = "normal";
+      if (this.need_update || (this.type === "suggested" && this.suggestion_owner !== Page.user.auth_address)) this.update();
+      const error = this.query_failed ? h("div.error", {key: "users-error-" + this.type, role: "status"}, [
+        _("Could not update users. "), h("a.link", {href: "#Retry", onclick: this.handleRetryClick}, _("Retry"))
+      ]) : null;
+      if (!this.users.length) return error;
+      const classname = type === "grid" ? ".grid" : type;
       return h("div.UserList.users" + classname + "." + this.type, {
         afterCreate: Animation.show
-      }, this.users.map((user) => {
-        return user.renderList(type, this.type);
-      }));
+      }, [error, this.users.map((user) => user.renderList(type, this.type))]);
     }
   }
 

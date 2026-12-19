@@ -129,3 +129,66 @@ test("thread queries use the linked hub independently of the home feed filter", 
   thread.post_list.update();
   assert.equal(f.calls.shift().params[1].feed_hub, otherHub);
 });
+
+test("activity queries include a comment id and align the like and follow columns", () => {
+  for (const directories of ["all", ["data/users/bob.epix"]]) {
+    const f = fixture();
+    const list = new f.context.ActivityList();
+    list.directories = directories;
+    list.queryActivities(() => {});
+    const branches = f.calls[0].params[0].split("UNION ALL");
+    assert.equal(branches.length, directories === "all" ? 2 : 3);
+    assert.match(branches[0], /date_added, comment\.comment_id AS comment_id,/);
+    for (const branch of branches.slice(1)) assert.match(branch, /date_added, NULL AS comment_id,/);
+  }
+});
+
+function snippet(list, group) {
+  const [card] = list.renderActivity(group);
+  return card.children.find(child => child.tag === "div.body").children.find(child => child.tag === "a.link.activity-reply");
+}
+
+test("a comment snippet opens its exact reply while the post and both profile links remain available", () => {
+  const f = fixture();
+  const row = {...activity("comment", hub, 465), comment_id: 1234567890123};
+  const {list, groups} = load(f, [row], [profile(hub, otherHub)]);
+  const reply = snippet(list, groups[0]);
+  assert.equal(reply.children, "A reply");
+  assert.equal(reply.props.onclick, f.context.Page.handleLinkClick);
+  assert.equal(reply.props.href, "?Post/" + hub + "/alice.epix/465/bob.epix_1234567890123");
+  const thread = new f.context.ContentThread();
+  thread.setPost(...reply.props.href.split("/").slice(1));
+  assert.equal(thread.post_list.filter_hub, hub);
+  assert.equal(thread.post_list.focus_uri, "bob.epix_1234567890123");
+  const hrefs = links(list.renderActivity(groups[0]));
+  assert.ok(hrefs.includes("?Post/" + hub + "/alice.epix/465"));
+  assert.ok(hrefs.includes("?Profile/" + hub + "/alice.epix/alice@xid.epix"));
+  assert.ok(hrefs.includes("?Profile/" + hub + "/bob.epix/bob@xid.epix"));
+});
+
+test("legacy or malformed ids fall back to the post and an empty snippet remains usable", () => {
+  for (const comment_id of [null, undefined, "", "1/other"]) {
+    const f = fixture();
+    const {list, groups} = load(f, [{...activity(), comment_id, body: null}], [profile()]);
+    const reply = snippet(list, groups[0]);
+    assert.equal(reply.props.href, "?Post/" + hub + "/alice.epix/1");
+    assert.equal(reply.children, "View post");
+  }
+});
+
+test("same-second replies have distinct keys and equal-length edits refresh the linked snippet", () => {
+  const f = fixture();
+  const list = new f.context.ActivityList();
+  const refresh = (text, id) => {
+    list.need_update = true;
+    list.render();
+    f.calls.shift().cb([{...activity(), body: text, comment_id: id}, {...activity(), comment_id: 7}]);
+    f.calls.shift().cb([profile()]);
+    return snippet(list, list.activities[0]);
+  };
+  assert.equal(refresh("Today", 0).props.href, "?Post/" + hub + "/alice.epix/1/bob.epix_0");
+  const keys = list.activities.map(group => list.renderActivity(group)[0].props.key);
+  assert.notEqual(keys[0], keys[1]);
+  assert.equal(refresh("Later", 0).children, "Later");
+  assert.equal(refresh("Later", 12).props.href, "?Post/" + hub + "/alice.epix/1/bob.epix_12");
+});

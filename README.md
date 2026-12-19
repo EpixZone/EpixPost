@@ -78,21 +78,26 @@ MIT
 The Hubs page shows community information before a hub is downloaded. A review
 can include a General, Mature, or Adult content rating; topic labels; an
 availability observation; a problem report; and a short public note. Reviewers
-can update or withdraw their own review. Availability observations older than
-30 days remain visible as evidence but no longer affect discovery filters.
-Conflicting observations are shown together.
+can update or withdraw their own review. The current availability estimate uses
+the last 30 days. **Reported unavailable** also matches older verified reports
+until the reviewer updates or withdraws them. Older reports are marked with
+their age, and conflicting observations are shown together.
 
-Adult and recently reported unavailable hubs are hidden from discovery by
-default. Readers can change these filters, exclude topics or problem reports,
-hide individual hubs, or inspect filtered metadata and explicitly download a
-hub anyway. These preferences are local. Hiding a hub does not delete files
-already downloaded or stop seeding an existing hub. Seeded hubs remain visible
-for management.
+By default, discovery hides hubs reported as Adult, unavailable, Spam,
+Scam or phishing, Malware, or Abuse or exploitation. Expand **Hub Filters**
+to change these filters or exclude topics. Readers can also hide
+individual hubs, inspect filtered metadata, or explicitly download a filtered
+hub. These preferences are local. Hiding a hub does not delete files already
+downloaded or stop seeding an existing hub. Seeded hubs remain visible for
+management.
 
-Featured hubs are suggestions, not automatic downloads. New visitors choose a
-hub, download it, and select their xID or create a profile. Entering a hub address
-creates a preview first. A download acknowledgement is separate from completion:
-failed, incomplete, or timed-out attempts offer a retry.
+After you grant data merging on a fresh setup, Epix Post downloads the first
+featured hub automatically. It waits for saved preferences, the hub list, removal
+policy and community reports. An existing hub selection, an already seeded hub,
+a hidden or removed default, or a matching filter prevents automatic setup.
+Other hubs are opt-in. Entering an address creates a preview first. You can
+retry a failed or incomplete download from Hubs. Profile creation waits for
+a verified, complete copy.
 
 Reviews are stored in `data/users/<xid>/hub_reviews.json` on an already joined
 hub, preferring a featured hub where the reviewer has a profile. Reading or
@@ -132,7 +137,7 @@ node --test tests/*.test.cjs
 
 Tests cover community identity and provenance, duplicate reports, withdrawals,
 expiry, write failures, account changes, download lifecycle and retries, filters,
-explicit hub selection, and existing feed/profile behavior.
+first-run hub setup, explicit hub selection, and feed and profile behavior.
 
 For browser regression checks, serve the repository over local HTTP:
 
@@ -154,6 +159,15 @@ For browser regression checks, serve the repository over local HTTP:
   loading the language again. No node or account is required.
 - `tests/avatar-navigation.html` switches feed tabs with a test wrapper and
   fresh user cards. It should report one thumbnail request after five switches.
+
+For the optional three-account test, use Node.js 24 and Playwright with the
+corresponding browser binaries installed. Run `node tests/hub-sharing.browser.cjs`
+for Chromium or `BROWSER=firefox node tests/hub-sharing.browser.cjs` for Firefox.
+Set `BROWSER_PATH` to select a browser executable. Each account runs the app in
+a separate browser context with its own SQLite index. The test simulates
+EpixNet commands, signing, and file transfers in memory. It covers creating and
+announcing a hub, discovering and joining it, posting and replying after reload,
+and downloading by address without joining. It uses no live keys or peers.
 
 To compare navigation or startup with the original source, extract commit `b4df249` into
 an `EpixPost-before` directory next to this repository, serve their parent

@@ -8,6 +8,7 @@
       this.renderAddHub = this.renderAddHub.bind(this);
       this.updateHubs = this.updateHubs.bind(this);
       this.handleDownloadClick = this.handleDownloadClick.bind(this);
+      this.handlePreviewClick = this.handlePreviewClick.bind(this);
       this.handleJoinClick = this.handleJoinClick.bind(this);
       this.handleMenuClick = this.handleMenuClick.bind(this);
       this.handleCopyClick = this.handleCopyClick.bind(this);
@@ -49,8 +50,7 @@
       // Addresses this session already tried to auto-resume, so a failing
       // finishHubSetup does not loop.
       this.resume_attempted = {};
-      // Resume check at app boot: a pending hub creation may have been
-      // interrupted by the post-clone wrapper redirect reloading the page.
+      // A reload can interrupt setup after the clone has been created.
       Page.on_user_info.then(() => {
         this.checkPendingHub();
       });
@@ -109,6 +109,38 @@
       Page.projector.scheduleRender();
     }
 
+    // A direct post/profile link can be opened before the Hubs view ever
+    // loads. Use the same report checks, progress and retry as a hub card.
+    renderLinkedDownload(address) {
+      if (HubCommunity.normalizeAddress(address) !== address || address === Page.address) {
+        return h("p", _("Invalid hub address"));
+      }
+      if (!Page.sitePermissions().includes("Merger:EpixPost")) {
+        return h("button.button.button-submit", {type: "button", onclick: Page.shell.handleSelectUserClick}, _("Enable data merging"));
+      }
+      const community = this.community;
+      if (Page.merged_sites_loaded && !community.loaded && !community.loading && !community.error) community.load();
+      const review = community.error || (community.loaded && community.reasons(address).length);
+      return h("div.linked-download", [
+        this.renderDownloadStatus(address),
+        review ? h("p", community.error || _("This hub matches your filters.")) : void 0,
+        review ? h("button.button", {key: "review", type: "button", address: address, onclick: this.handlePreviewClick}, _("Review hub"))
+          : !community.loaded ? h("p", {role: "status"}, _("Checking community reports…")) : this.renderDownload(address)
+      ]);
+    }
+
+    handlePreviewClick(e) {
+      const address = e.currentTarget.attributes.address.value;
+      if (!PostRemoval.notify(address)) return false;
+      this.previewHub(address);
+      if (this.community.reasons(address).length) this.community.show_filtered = true;
+      return Page.navigate("?Hubs");
+    }
+
+    previewHub(address) {
+      this.manual_hubs[address] = {address: address, title: _("Hub preview"), description: _("Review the available community reports before downloading.")};
+    }
+
     renderDownload(address) {
       var download = Page.getHubDownload(address);
       var busy = download.state === "requesting" || download.state === "downloading";
@@ -136,11 +168,12 @@
         return Page.shell.handleSelectUserClick();
       }
       if (Page.user != null ? Page.user.hub : void 0) {
+        var identity = Page.getUserIdentity();
         Page.cmd("wrapperConfirm", [
           _("You already have a profile on hub") + " <b>" + this.getHubTitle(Page.user.hub) + "</b>.<br>" + _("Are you sure you want to create a new one?"),
           _("Create new profile")
         ], () => {
-          this.joinHub(hub);
+          if (identity === Page.getUserIdentity()) this.joinHub(hub);
         });
       } else {
         this.joinHub(hub);
@@ -149,7 +182,11 @@
     }
 
     joinHub(hub) {
-      if (!PostRemoval.notify(hub)) return;
+      if (!PostRemoval.notify(hub) || this.joining[hub]) return;
+      if (!Page.canJoinHub(hub, this.hubs.find((site) => site.address === hub))) {
+        this.update();
+        return;
+      }
       this.joining[hub] = true;
       Page.projector.scheduleRender();
       HubActions.joinHub(hub, null, (ok) => {
@@ -247,7 +284,7 @@
         return false;
       }
       // An address is a metadata preview, not consent to fetch its content.
-      this.manual_hubs[address] = {address: address, title: _("Hub preview"), description: _("Review the available community reports before downloading.")};
+      this.previewHub(address);
       this.add_value = "";
       this.update();
       return false;
@@ -262,7 +299,7 @@
       var ref, ref1;
       var default_hubs = ((ref = Page.site_info.content) != null ? (ref1 = ref.settings) != null ? ref1.default_hubs : void 0 : void 0) || {};
       for (var address in default_hubs) {
-        if (PostRemoval.allowed(address)) return address;
+        if (Page.canJoinHub(address)) return address;
       }
       return null;
     }
@@ -313,252 +350,144 @@
     }
 
     handleCreateSubmit() {
-      if (this.creating) {
-        return false;
-      }
-      var title = (this.create_title || "").trim();
-      var description = (this.create_description || "").trim();
+      if (this.creating || !this.canCreateHub()) return false;
+      const title = this.create_title.trim();
       if (!title) {
         Page.cmd("wrapperNotification", ["error", _("Hub name is required")]);
         return false;
       }
-      var default_hub = this.getDefaultHubAddress();
-      if (!default_hub) {
-        Page.cmd("wrapperNotification", ["error", _("No default hub available to clone")]);
+      const source = this.getDefaultHubAddress();
+      if (!source) {
+        Page.cmd("wrapperNotification", ["error", _("Download a featured hub before creating your own.")]);
         return false;
       }
-      this.creating = true;
-      this.setCreateStatus(_("Creating your hub..."));
-      // Persist the intent BEFORE cloning: the node pushes a wrapper redirect
-      // to the new site after the clone, which may reload the page before the
-      // WS response arrives. checkPendingHub() resumes from this state.
-      Page.local_storage.pending_hub = {
-        title: title,
-        description: description,
-        ts: Time.timestamp()
-      };
-      Page.saveLocalStorage(() => {
-        Page.cmd("siteClone", [default_hub], (res) => {
-          if (!res || res.error || !res.address) {
-            delete Page.local_storage.pending_hub;
-            Page.saveLocalStorage();
-            this.failHubSetup((res != null ? res.error : void 0));
-            return;
-          }
-          this.finishHubSetup(res.address);
-        });
-      });
+      this.finishHubSetup(null, {source, title, description: this.create_description.trim()});
       return false;
     }
 
-    failHubSetup(error) {
-      this.creating = false;
-      this.setCreateStatus(null);
-      Page.cmd("wrapperNotification", ["error", _("Hub creation failed") + (error ? ": " + error : "")]);
+    pendingHub(address) {
+      const pending = Page.local_storage?.pending_hub;
+      return pending && pending.address === address && pending.identity === Page.getUserIdentity() ? pending : null;
     }
 
-    // Configure a freshly cloned hub: register it as a merged site, write
-    // title/description/admin_xid into its content.json, sign + publish it
-    // with the stored key, create the user's profile there and announce it.
-    // Idempotent, so an interrupted run can be resumed on the same address.
-    finishHubSetup(address) {
-      if (!PostRemoval.notify(address)) return;
-      var ref;
-      var pending = (((ref = Page.local_storage) != null ? ref.pending_hub : void 0)) || {};
-      this.creating = true;
-      this.setCreateStatus(_("Configuring your new hub..."));
-      var inner_path = "merged-EpixPost/" + address + "/content.json";
-      // Idempotent: registers the (already served) clone as a merged site and
-      // triggers the merger db rebuild + siteInfo push.
-      Page.cmd("mergerSiteAdd", [address], (added) => {
-        if (added !== "ok" && added !== true) {
-          this.failHubSetup(added && added.error);
-          return;
-        }
-        this.getMergedContent(address, 0, (content) => {
-          if (!content) {
-            this.failHubSetup(_("Not an Epix Post hub"));
-            return;
-          }
-          if (pending.title) {
-            content.title = pending.title;
-          }
-          if (pending.description) {
-            content.description = pending.description;
-          }
-          content.admin_xid = Page.user.getDirectory();
-          Page.cmd("fileWrite", [inner_path, Text.fileEncode(content)], (res_write) => {
-            if (res_write !== "ok") {
-              this.failHubSetup((res_write != null ? res_write.error : void 0) || res_write);
-              return;
-            }
-            Page.cmd("siteSign", {inner_path: inner_path, privatekey: "stored"}, (res_sign) => {
-              if (res_sign !== "ok") {
-                this.failHubSetup((res_sign != null ? res_sign.error : void 0) || res_sign);
-                return;
-              }
-              Page.cmd("sitePublish", {inner_path: inner_path}, (published) => {
-                if (published !== "ok") { this.failHubSetup(published && published.error); return; }
-                this.admin_xids[address] = content.admin_xid;
-                this.setCreateStatus(_("Creating your profile on the new hub..."));
-                this.joinNewHub(address, (joined) => {
-                  if (!joined) { this.failHubSetup(_("Profile creation was not published.")); return; }
-                  this.setCreateStatus(_("Announcing your hub..."));
-                  Page.user.announceHub(address, content.title, content.description || "", (announced) => {
-                    if (announced !== "ok") { this.failHubSetup(announced && announced.error); return; }
-                    delete Page.local_storage.pending_hub;
-                    Page.saveLocalStorage();
-                    this.creating = false;
-                    this.create_visible = false;
-                    this.create_title = "";
-                    this.create_description = "";
-                    this.setCreateStatus(null);
-                    Page.cmd("wrapperNotification", ["done", _("Your hub is ready!"), 8000]);
-                    Page.updateSiteInfo(() => {
-                      this.update();
-                    });
-                  });
-                });
-              });
-            });
-          });
-        });
-      });
-    }
-
-    // The clone lives on this node, but right after mergerSiteAdd the merged
-    // path may not resolve yet: retry the fileGet a few times.
-    getMergedContent(address, attempt, cb) {
-      Page.cmd("fileGet", {
-        "inner_path": "merged-EpixPost/" + address + "/content.json",
-        "required": false
-      }, (res) => {
-        var content = null;
-        if (res) {
-          try {
-            content = JSON.parse(res);
-          } catch (err) {
-            content = null;
-          }
-        }
-        if (content) {
-          cb(content);
-        } else if (attempt < 5) {
-          setTimeout((() => {
-            this.getMergedContent(address, attempt + 1, cb);
-          }), 1000);
-        } else {
-          cb(null);
-        }
-      });
-    }
-
-    // Create the user's profile on the new hub, skipping the join when it
-    // already exists (resumed setup) to avoid HubActions' error notification.
-    joinNewHub(address, cb) {
-      if (!PostRemoval.notify(address)) { cb(false); return; }
-      if (Page.user_hubs && Page.user_hubs[address]) {
-        cb(true);
-        return;
-      }
-      Page.cmd("fileGet", {
-        "inner_path": "merged-EpixPost/" + address + "/data/users/" + Page.user.getDirectory() + "/content.json",
-        "required": false
-      }, (found) => {
-        if (found) {
-          Page.checkUser(() => {
-            cb(true);
-          });
-          return;
-        }
-        HubActions.joinHub(address, null, (ok) => {
-          cb(ok);
-        });
-      });
-    }
-
-    // Resume an interrupted hub creation. Called once at app boot and on
-    // every Hubs page refresh: when local_storage.pending_hub is fresh
-    // (< 30 min), look for an owned, seeded EpixPost hub whose content still
-    // has an empty admin_xid and continue finishHubSetup on it. When none is
-    // found the pending state is kept: renderHub shows a "Finish hub setup"
-    // button on owned cards with an empty admin_xid instead.
-    checkPendingHub(sites) {
-      var ref;
-      var pending = (ref = Page.local_storage) != null ? ref.pending_hub : void 0;
-      if (!pending || this.creating) {
-        return;
-      }
-      if (!this.canCreateHub()) {
-        return;
-      }
-      if (Time.timestamp() - (pending.ts || 0) > 30 * 60) {
-        return;
-      }
-      var check = (sites) => {
-        var candidates = [];
-        for (var address in sites) {
-          var site = sites[address];
-          if (!PostRemoval.allowed(address) || !site || !site.settings || !site.settings.own) {
-            continue;
-          }
-          if (this.isDefault(address) || this.resume_attempted[address]) {
-            continue;
-          }
-          candidates.push(site);
-        }
-        var tryNext = () => {
-          if (this.creating || !candidates.length) {
-            return;
-          }
-          var site = candidates.shift();
-          this.getAdminXidAsync(site, (admin) => {
-            if (admin === "") {
-              this.resume_attempted[site.address] = true;
-              this.log("Resuming pending hub setup on", site.address);
-              Page.cmd("wrapperNotification", ["info", _("Resuming hub setup..."), 5000]);
-              this.finishHubSetup(site.address);
-            } else {
-              tryNext();
-            }
-          });
-        };
-        tryNext();
+    // A clone is owned, served and visible via mergerSiteList as soon as
+    // siteClone returns. Never re-download it or redirect away from setup.
+    async finishHubSetup(address, options) {
+      if (this.creating || !this.canCreateHub()) return;
+      if (address && Page.local_storage?.pending_hub?.address === address && !this.pendingHub(address)) return;
+      const creator = Page.user;
+      const identity = Page.getUserIdentity();
+      const generation = Page.user_identity_generation;
+      const current = () => identity === Page.getUserIdentity() && generation === Page.user_identity_generation;
+      const ensureCurrent = () => {
+        if (!current()) throw new Error(_("The account changed. Resume setup with the original account."));
+        if (address && !PostRemoval.allowed(address)) throw new Error(PostRemoval.message(PostRemoval.check(address)));
       };
-      if (sites) {
-        check(sites);
-      } else {
-        Page.cmd("mergerSiteList", true, check);
+      this.creating = true;
+      try {
+        let pending = options || this.pendingHub(address);
+        if (!address) {
+          this.setCreateStatus(_("Creating your hub..."));
+          const result = await Page.cmd("siteClone", {address: pending.source, redirect: false});
+          address = HubCommunity.normalizeAddress(result?.address);
+          if (!address || address === pending.source || address === Page.address) throw new Error(_("Invalid clone address"));
+        }
+        ensureCurrent();
+        this.resume_attempted[address] = true;
+        this.setCreateStatus(_("Configuring your new hub..."));
+        // Bind recovery to this exact clone and account, never to the first
+        // owned hub with an empty admin field.
+        if (pending) {
+          Page.local_storage.pending_hub = {...pending, address, identity, ts: Time.timestamp()};
+          Page.saveLocalStorage();
+        }
+        const sites = await Page.cmd("mergerSiteList", true);
+        const site = sites?.[address];
+        if (!site?.settings?.own || !site.privatekey || this.isDefault(address)) throw new Error(_("Owned hub not found"));
+        const prefix = "merged-EpixPost/" + address + "/";
+        const read = async (file) => {
+          const text = await Page.cmd("fileGet", {inner_path: prefix + file, required: false});
+          if (typeof text !== "string") throw new Error(_("Could not read the hub configuration."));
+          return JSON.parse(text);
+        };
+        const content = await read("content.json");
+        const users = await read("data/users/content.json");
+        ensureCurrent();
+        const source = pending?.source || content.cloned_from;
+        if (!this.isDefault(source) || !PostRemoval.allowed(source) || (!pending && content.admin_xid)) {
+          throw new Error(_("This hub cannot be configured from the selected template."));
+        }
+        const admin = creator.getDirectory();
+        const prepared = HubTemplate.prepare({address, source, site, content, users, admin,
+          title: pending?.title || content.title, description: pending?.description ?? content.description});
+        if (!pending) {
+          Page.local_storage.pending_hub = {address, identity, source, title: prepared.root.title,
+            description: prepared.root.description, ts: Time.timestamp()};
+          Page.saveLocalStorage();
+        }
+        // sitePublish signs each manifest with the stored owner key. The
+        // user rules must be signed before the first profile is published.
+        for (const [file, manifest] of [["content.json", prepared.root], ["data/users/content.json", prepared.users]]) {
+          ensureCurrent();
+          const inner_path = prefix + file;
+          const written = await Page.cmd("fileWrite", [inner_path, Text.fileEncode(manifest)]);
+          if (written !== "ok") throw new Error(_("Could not save the hub configuration."));
+          ensureCurrent();
+          const published = await Page.cmd("sitePublish", {inner_path, privatekey: "stored"});
+          if (published !== "ok") throw new Error(_("Could not publish the hub configuration."));
+        }
+        ensureCurrent();
+        this.admin_xids[address] = admin;
+        this.setCreateStatus(_("Creating your profile on the new hub..."));
+        const profilePath = prefix + "data/users/" + admin + "/data.json";
+        const profile = await Page.cmd("fileGet", {inner_path: profilePath, required: false});
+        ensureCurrent();
+        if (profile === null) {
+          const joined = await new Promise(resolve => HubActions.joinHub(address, null, resolve));
+          if (!joined) throw new Error(_("Profile creation was not published."));
+        } else if (!Page.user_hubs[address]) {
+          // Retry a previous write whose publish was interrupted, without
+          // replacing any existing profile data.
+          if (typeof profile !== "string" || JSON.parse(profile)?.hub !== address ||
+              await Page.cmd("sitePublish", {inner_path: profilePath}) !== "ok") {
+            throw new Error(_("Could not publish the existing profile."));
+          }
+          Page.checkUser();
+        }
+        ensureCurrent();
+        this.setCreateStatus(_("Announcing your hub..."));
+        const announced = await new Promise(resolve => creator.announceHub(address, prepared.root.title,
+          prepared.root.description || "", resolve, current));
+        if (announced !== "ok") throw new Error(announced?.error || _("Could not announce your hub."));
+        ensureCurrent();
+        if (this.pendingHub(address)) delete Page.local_storage.pending_hub;
+        Page.saveLocalStorage();
+        this.create_title = "";
+        this.create_description = "";
+        this.create_visible = false;
+        Page.cmd("wrapperNotification", ["done", _("Your hub is ready!"), 8000]);
+        Page.updateSiteInfo(() => this.update());
+      } catch (error) {
+        if (address) {
+          this.create_visible = false;
+          this.update();
+        }
+        Page.cmd("wrapperNotification", ["error", _("Hub creation failed") + " — " +
+          (error?.error || error?.message || _("Please try again."))]);
+      } finally {
+        this.creating = false;
+        this.setCreateStatus(null);
       }
     }
 
-    // The admin_xid of a merged site, from the siteInfo content summary when
-    // it carries the key, else from the hub's own content.json.
-    getAdminXidAsync(site, cb) {
-      if (!PostRemoval.allowed(site.address)) { cb(null); return; }
-      if (site.content && typeof site.content.admin_xid === "string") {
-        this.admin_xids[site.address] = site.content.admin_xid;
-        cb(site.content.admin_xid);
-        return;
-      }
-      Page.cmd("fileGet", {
-        "inner_path": "merged-EpixPost/" + site.address + "/content.json",
-        "required": false
-      }, (res) => {
-        var admin = null;
-        if (res) {
-          try {
-            var content = JSON.parse(res);
-            admin = typeof content.admin_xid === "string" ? content.admin_xid : null;
-          } catch (err) {
-            admin = null;
-          }
-        }
-        if (admin != null) {
-          this.admin_xids[site.address] = admin;
-        }
-        cb(admin);
-      });
+    // Reloads may interrupt setup even after the root or profile is signed.
+    checkPendingHub() {
+      const address = Page.local_storage?.pending_hub?.address;
+      if (!address || this.creating || this.resume_attempted[address] || !this.canCreateHub()) return;
+      const pending = this.pendingHub(address);
+      if (!pending || !Number.isFinite(pending.ts) || Time.timestamp() - pending.ts > 30 * 60) return;
+      if (!PostRemoval.allowed(address) || !PostRemoval.allowed(pending.source)) return;
+      this.finishHubSetup(address);
     }
 
     // Cached admin_xid for a hub card: the mergerSiteList content summary
@@ -641,7 +570,7 @@
           if (!sites[address]) this.default_hubs.push({users: [], address: address, content: defaults[address], type: "available"});
         });
         this.updateDiscover(sites, generation);
-        this.checkPendingHub(sites);
+        this.checkPendingHub();
       });
     }
 
@@ -667,16 +596,15 @@
       var rendered = 0;
       var address = hub.address;
       var seeded = hub.type === "seeded";
-      var download = Page.getHubDownload(address);
-      var ready = seeded && Page.isHubReady(hub) && download.state !== "unavailable" && download.state !== "error";
+      var ready = seeded && Page.canJoinHub(address, hub);
       var joined = this.isJoined(address);
       var active = this.isActive(address);
       var menu = this.menus[address];
       var title = (hub.content != null ? hub.content.title : void 0) || address.slice(0, 16) + "...";
       var admin = this.getAdminXid(hub);
-      // An owned hub whose content still has an empty admin_xid is a clone
-      // whose setup never finished (e.g. the page reloaded mid-creation).
-      var setup_unfinished = seeded && admin === "" && (hub.settings != null ? hub.settings.own : void 0) && !this.isDefault(address);
+      // A failure after signing the root still needs a way to retry.
+      var setup_unfinished = seeded && hub.settings?.own && !this.isDefault(address) &&
+        (this.pendingHub(address) || (admin === "" && Page.local_storage?.pending_hub?.address !== address));
       return h("div.hub.card.hub-detail", {
         key: address + hub.type
       }, [
@@ -701,7 +629,7 @@
               onclick: this.handleFinishSetupClick,
               classes: {loading: this.creating}
             }, _("Finish hub setup")) : void 0,
-            ready && !joined ? h("a.button.button-small", {
+            ready && !joined && !setup_unfinished ? h("a.button.button-small", {
               href: "#Join:" + address,
               address: address,
               onclick: this.handleJoinClick,
@@ -734,7 +662,7 @@
             var avatar = "merged-EpixPost/" + hub.address + "/" + user.directory + "/avatar." + user.avatar;
             rendered += 1;
             return h("a.avatar", {
-              key: user.user_name,
+              key: user.directory,
               title: user.user_name,
               style: "background-image: url('" + avatar + "')"
             });
@@ -863,6 +791,15 @@
     }
 
     render() {
+      if (!Page.sitePermissions().includes("Merger:EpixPost")) {
+        if (!Page.on_loaded.resolved) Page.on_loaded.resolve();
+        return h("div#Content.center.content-hubs", [
+          h("h1", _("Hubs")),
+          h("div.hubs-note", _("Enable data merging to connect to hubs and read their posts.")),
+          this.community.renderFilters(),
+          h("button.button.button-submit", {type: "button", onclick: Page.shell.handleSelectUserClick}, _("Enable data merging"))
+        ]);
+      }
       if (this.loaded && !Page.on_loaded.resolved) {
         Page.on_loaded.resolve();
       }
@@ -871,12 +808,20 @@
         this.need_update = false;
         this.updateHubs();
       }
-      var available = this.default_hubs.filter((hub) => this.community.show_filtered || !this.community.reasons(hub.address).length);
-      var discover = this.discover.filter((hub) => this.community.show_filtered || !this.community.reasons(hub.address).length);
-      var filtered = this.default_hubs.concat(this.discover).filter((hub) => this.community.reasons(hub.address).length).length;
+      // Announcements can arrive before their signed reports. Reuse a
+      // previous result during refresh only for the same set of sources.
+      const reportsReady = this.community.loaded || this.community.verified_sources === this.community.reportSources();
+      let filtered = 0;
+      const visible = (hub) => {
+        if (!this.community.reasons(hub.address).length) return true;
+        filtered++;
+        return this.community.show_filtered;
+      };
+      const available = reportsReady ? this.default_hubs.filter(visible) : [];
+      const discover = reportsReady ? this.discover.filter(visible) : [];
       return h("div#Content.center.content-hubs", [
         h("h1", _("Hubs")),
-        h("div.hubs-note", _("Hubs store profiles and posts. Choose a hub before downloading its content.")),
+        h("div.hubs-note", _("Hubs store profiles and posts. Epix Post downloads the first featured hub on setup. You choose any additional hubs.")),
         PostRemoval.renderStatus(),
         this.community.renderFilters(),
         this.renderCreateHubButton(),

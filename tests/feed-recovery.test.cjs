@@ -226,17 +226,19 @@ test("manual retry clears a permanent error even when the successful data is unc
   assert.doesNotMatch(JSON.stringify(list.render()), /Could not update the feed/);
 });
 
-test("unchanged post rows still update pagination after showing more posts", () => {
+test("a second page reveals the extra post only after showing more posts", () => {
   const f = fixture();
   const list = new f.context.PostList();
   const rows = () => Array.from({ length: 11 }, (_, index) => ({ ...post(), post_id: index + 1 }));
   list.update();
   finishPost(f, rows());
   assert.equal(list.has_more, true);
+  assert.equal(list.posts.length, 10);
   const previousRenders = f.renders;
   list.handleMoreClick();
   finishPost(f, rows());
   assert.equal(list.has_more, false);
+  assert.equal(list.posts.length, 11);
   assert.ok(f.renders > previousRenders, "Pagination changes must update the rendered More control");
 });
 
@@ -390,4 +392,27 @@ test("exhausting one required query cancels sibling retries and late sibling cal
   assert.equal(list.posts[0].row, before);
   assert.equal(f.timers.size, 0);
   assert.equal(f.calls.length, 0);
+});
+
+test("a saved feed filter for a removed hub cannot hide another available hub", () => {
+  const {context} = fixture();
+  context.Page.local_storage.settings.feed_hub = "epix1old";
+  context.Page.merged_sites = {epix1old: {}, epix1new: {}};
+  const lists = [new context.PostList(), new context.ActivityList()];
+  for (const list of lists) {
+    list.is_feed = true;
+    assert.equal(list.getFeedHub(), "epix1old");
+  }
+  context.RemovalPolicy.decisions.set("epix1old", {status: "removed"});
+  for (const list of lists) assert.equal(list.getFeedHub(), null);
+});
+
+test("a thread selects a full post even when its signed ID is a hexadecimal nonce", () => {
+  const f = fixture();
+  const list = new f.context.PostList();
+  const id = "fb0e2f16d5b4a2d3fa4dc56f4096be02";
+  list.filter_post_ids = [id];
+  list.update();
+  finishPost(f, {...post(), post_id: id});
+  assert.equal(list.posts[0].row.selected, true);
 });

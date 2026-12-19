@@ -15,103 +15,93 @@
       this.user_list_recent = new UserList("recent");
       this.user_list_recent.limit = 24;
       this.loaded = true;
-      this.need_update = false;
+      this.need_update = true;
       this.search = "";
       this.num_users_total = null;
+      this.count_query = null;
     }
 
     handleSuggestedMoreClick() {
-      this.user_list_suggested.limit += 90;
-      this.user_list_suggested.need_update = true;
-      this.user_list_suggested.loading = true;
-      Page.projector.scheduleRender();
-      return false;
+      return this.showMore(this.user_list_suggested, 9);
     }
 
     handleRecentMoreClick() {
-      this.user_list_recent.limit += 24;
-      this.user_list_recent.need_update = true;
-      this.user_list_recent.loading = true;
+      return this.showMore(this.user_list_recent, 24);
+    }
+
+    showMore(list, amount) {
+      if (list.loading || list.need_update || !list.has_more) return false;
+      list.limit += amount;
+      list.need_update = true;
       Page.projector.scheduleRender();
       return false;
     }
 
     handleSearchInput(e) {
-      var rate_limit;
-      if (e == null) {
-        e = null;
-      }
       this.search = e.target.value;
-      if (this.search === "") {
-        rate_limit = 0;
-      }
-      if (this.search.length < 3) {
-        rate_limit = 400;
-      } else {
-        rate_limit = 200;
-      }
-      return RateLimit(rate_limit, () => {
-        this.log("Search", this.search);
-        this.user_list_recent.search = this.search;
-        this.user_list_recent.need_update = true;
-        this.user_list_recent.limit = 24;
-        return Page.projector.scheduleRender();
+      const recent = this.user_list_recent;
+      const term = this.search.trim();
+      if (term === recent.search) return;
+      recent.search = term;
+      recent.limit = 24;
+      recent.need_update = true;
+      Page.projector.scheduleRender();
+    }
+
+    updateCount() {
+      // A zero count is a normal result while the first hub is downloading.
+      // Refresh only on a page update, never on the render the count triggers.
+      if (this.count_query) this.count_query.cancel();
+      this.count_query = new QueryRows(() => {});
+      this.count_query.run("SELECT COUNT(DISTINCT directory) AS num FROM json WHERE file_name = 'data.json' AND directory LIKE 'data/users/%' AND " + PostRemoval.sqlScope("json.site"), (rows) => {
+        const count = rows[0] && rows[0].num;
+        if (!Number.isSafeInteger(count) || count < 0 || count === this.num_users_total) return;
+        this.num_users_total = count;
+        Page.projector.scheduleRender();
       });
     }
 
+    renderMore(list, handler) {
+      if (!list.has_more || list.query_failed) return;
+      if (list.loading) return h("span.more", {key: list.type, role: "status"}, _("Loading..."));
+      return h("a.more." + list.type, {href: "#", onclick: handler}, _("Show more..."));
+    }
+
     render() {
-      var ref, ref1, ref2;
       if (this.loaded && !Page.on_loaded.resolved) {
         Page.on_loaded.resolve();
       }
-      if (this.need_update || !this.num_users_total) {
-        Page.cmd("dbQuery", "SELECT COUNT(DISTINCT directory) AS num FROM json WHERE file_name = 'data.json' AND directory LIKE 'data/users/%'", (res) => {
-          this.num_users_total = res[0]["num"];
-          return Page.projector.scheduleRender();
-        });
-      }
       if (this.need_update) {
-        this.log("Updating");
         this.need_update = false;
-        if ((ref = this.user_list_recent) != null) {
-          ref.need_update = true;
-        }
-        if ((ref1 = this.user_list_active) != null) {
-          ref1.need_update = true;
-        }
-        if (Page.user.auth_address) {
-          if ((ref2 = this.user_list_suggested) != null) {
-            ref2.need_update = true;
-          }
-        }
+        this.updateCount();
+        this.user_list_recent.need_update = true;
+        this.user_list_active.need_update = true;
+        this.user_list_suggested.need_update = true;
       }
+      const recent = this.user_list_recent;
+      const searching = !!recent.search;
+      const suggestions = !searching && this.user_list_suggested.render("grid");
+      const results = recent.render("grid");
       return h("div#Content.center.content-users", [
         h("input.text.big.search", {
+          type: "search",
           placeholder: _("Search in users..."),
+          "aria-label": _("Search in users..."),
           value: this.search,
           oninput: this.handleSearchInput
-        }), !this.search ? [
+        }), !searching ? [
           this.user_list_suggested.users.length > 0 ? h("h2.suggested", _("Suggested users")) : void 0,
-          this.user_list_suggested.render("grid"),
-          this.user_list_suggested.users.length === this.user_list_suggested.limit ? h("a.more.suggested", {
-            href: "#",
-            onclick: this.handleSuggestedMoreClick
-          }, _("Show more...")) : this.user_list_suggested.users.length > 0 && this.user_list_suggested.loading ? h("a.more.suggested", {
-            href: "#",
-            onclick: this.handleSuggestedMoreClick
-          }, _("Loading...")) : void 0,
+          suggestions,
+          this.renderMore(this.user_list_suggested, this.handleSuggestedMoreClick),
           this.user_list_active.users.length > 0 ? h("h2.active", _("Most active")) : void 0,
           this.user_list_active.render("grid"),
-          this.user_list_recent.users.length > 0 ? h("h2.recent", _("New users in Epix Post")) : void 0
+          recent.users.length > 0 ? h("h2.recent", _("New users in Epix Post")) : void 0
         ] : void 0,
-        this.user_list_recent.render("grid"),
-        this.user_list_recent.users.length === this.user_list_recent.limit ? h("a.more.recent", {
-          href: "#",
-          onclick: this.handleRecentMoreClick
-        }, _("Show more...")) : this.user_list_recent.users.length > 0 && this.user_list_recent.loading ? h("a.more.recent", {
-          href: "#",
-          onclick: this.handleRecentMoreClick
-        }, _("Loading...")) : void 0, this.user_list_recent.users.length ? h("h5", {
+        results,
+        this.renderMore(recent, this.handleRecentMoreClick),
+        searching && !recent.users.length && !recent.query_failed ? h("p", {role: "status"},
+          recent.loading ? _("Searching...") : _("No matching users.")) : void 0,
+        !searching && recent.users.length && this.num_users_total != null ? h("h5", {
           style: "text-align: center"
         }, _("Total:") + " " + this.num_users_total + " " + _("registered users")) : void 0
       ]);

@@ -15,7 +15,7 @@ function fixture() {
     _: (value) => value,
     Page: null,
   });
-  for (const file of ["utils/Deferred.js", "User.js", "AnonUser.js"]) {
+  for (const file of ["utils/Deferred.js", "User.js", "AnonUser.js", "utils/HubActions.js"]) {
     require("./helpers/removal-fixture.cjs")(context);
     vm.runInContext(fs.readFileSync(path.join(__dirname, "../js", file), "utf8"), context);
     Object.assign(context, context.window);
@@ -33,7 +33,7 @@ function fixture() {
     user_check_callbacks: [],
     xid_profiles: {},
     local_storage: { settings: {}, followed_users: {} },
-    merged_sites: { "default-hub": {} },
+    merged_sites: { "default-hub": {content: {merged_type: "EpixPost"}} },
     projector: { scheduleRender() {} },
     content: { update() {} },
     shell: { follows: {}, saveFollows() {} },
@@ -76,7 +76,7 @@ function fixture() {
     resolveXid(name);
     resolveInfo();
   };
-  return { Page, User: context.User, calls, take, info, row, resolveXid, resolveInfo, finishProfile };
+  return { Page, User: context.User, HubActions: context.HubActions, calls, take, info, row, resolveXid, resolveInfo, finishProfile };
 }
 
 test("late profile queries cannot replace the selected account and boot callbacks finish", () => {
@@ -316,7 +316,7 @@ test("profile bootstrap respects removed defaults and a chosen seeded hub", () =
     Page.local_storage.settings.removed_hubs = {"default-hub": true};
     if (chosen) {
       Page.local_storage.settings.hub = chosen;
-      Page.merged_sites[chosen] = {};
+      Page.merged_sites[chosen] = {content: {merged_type: "EpixPost"}};
     }
     Page.checkUser(); take("dbQuery").cb([]);
     if (chosen) assert.equal(take("fileGet").params.inner_path, "merged-EpixPost/chosen-hub/data/users/alice.epix/data.json");
@@ -340,4 +340,98 @@ test("following updates the button on write and refreshes the signed feed after 
   assert.equal(refreshes, 0);
   take("sitePublish").cb("ok");
   assert.equal(refreshes, 1);
+});
+
+test("automatic profile creation waits for a verified complete hub, even after its manifest arrives", () => {
+  for (const state of ["requesting", "downloading", "error", "unavailable", "missing files"]) {
+    const {Page, calls, take, info} = fixture();
+    Page.site_info = info("alice");
+    if (state === "missing files") Page.merged_sites["default-hub"].bad_files = 1;
+    else Page.hub_downloads = new Map([["default-hub", {state}]]);
+    Page.checkUser();
+    take("dbQuery").cb([]);
+    assert.equal(calls.some(call => call.command === "fileGet"), false, state);
+  }
+});
+
+test("a hub removed during the profile file check is never seeded over", () => {
+  const {Page, calls, take, info} = fixture();
+  Page.site_info = info("alice");
+  Page.checkUser();
+  take("dbQuery").cb([]);
+  Page.local_storage.settings.removed_hubs = {"default-hub": true};
+  take("fileGet").cb(null);
+  assert.equal(calls.some(call => call.command === "fileWrite"), false);
+});
+
+test("manual profile creation never overwrites data left without a signed manifest", () => {
+  for (const data of ["", '{"follow":[{}]}', {error:"disconnected"}, undefined]) {
+    const {Page, HubActions, take, info, calls} = fixture();
+    Page.site_info = info("alice");
+    const results = [];
+    HubActions.joinHub("default-hub", null, result => results.push(result));
+    take("fileGet").cb(null);
+    const check = take("fileGet");
+    assert.match(check.params.inner_path, /alice\.epix\/data\.json$/);
+    check.cb(data);
+    assert.deepEqual(results, [false]);
+    assert.equal(calls.some(c => c.command === "fileWrite"), false);
+  }
+});
+
+test("manual joins release the UI without publishing across account switches", () => {
+  for (const stage of ["check", "write", "publish"]) {
+    const {Page, HubActions, take, info, calls} = fixture();
+    Page.site_info = info("alice");
+    const results = [];
+    HubActions.joinHub("default-hub", null, result => results.push(result));
+    take("fileGet").cb(null);
+    const check = take("fileGet");
+    if (stage === "check") Page.site_info = info("bob");
+    check.cb(null);
+    if (stage !== "check") {
+      const write = take("fileWrite");
+      if (stage === "write") Page.site_info = info("bob");
+      write.cb("ok");
+      if (stage === "publish") {
+        Page.site_info = info("bob");
+        take("sitePublish").cb("ok");
+      }
+    }
+    assert.deepEqual(results, [false]);
+    assert.equal(calls.some(c => ["fileWrite", "sitePublish", "dbQuery"].includes(c.command)), false);
+  }
+});
+
+test("manual joining publishes a genuinely new profile on the selected hub", () => {
+  const {Page, HubActions, take, info} = fixture();
+  Page.site_info = info("alice");
+  const results = [];
+  HubActions.joinHub("default-hub", null, result => results.push(result));
+  take("fileGet").cb(null);
+  take("fileGet").cb(null);
+  const write = take("fileWrite");
+  assert.equal(write.params[0], "merged-EpixPost/default-hub/data/users/alice.epix/data.json");
+  assert.equal(JSON.parse(write.params[1]).hub, "default-hub");
+  write.cb("ok");
+  take("sitePublish").cb("ok");
+  assert.deepEqual(results, [true]);
+  take("dbQuery");
+});
+
+test("joining a hub keeps the selected posting destination regardless of merger row order", () => {
+  for (const reverse of [false, true]) {
+    for (const selected of [undefined, "alice-hub"]) {
+      const {Page, info, row, take, resolveXid, resolveInfo} = fixture();
+      Page.site_info = info("alice");
+      Page.local_storage.settings.hub = selected;
+      const rows = [row("alice"), {...row("alice"), site: "default-hub", hub: "default-hub"}];
+      Page.checkUser();
+      take("dbQuery").cb(reverse ? rows.reverse() : rows);
+      resolveXid("alice");
+      resolveInfo();
+      assert.equal(Page.user.hub, selected || "default-hub");
+      assert.equal(Object.keys(Page.user_hubs).length, 2);
+    }
+  }
 });

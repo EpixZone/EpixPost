@@ -75,7 +75,7 @@
       if (!feed_hub || !/^epix1[a-z0-9]+$/.test(feed_hub)) {
         return null;
       }
-      if (!Page.merged_sites || !Page.merged_sites[feed_hub]) {
+      if (!Page.merged_sites || !Page.merged_sites[feed_hub] || !PostRemoval.allowed(feed_hub)) {
         return null;
       }
       return feed_hub;
@@ -123,7 +123,9 @@
       queries.run([query, param], (rows) => {
         // A post served by several hubs renders once per hub on purpose:
         // hubs are separate communities (each row's key includes the site).
+        // Only use the extra row to decide whether to show the More link.
         const has_more = rows.length > this.limit;
+        if (has_more) rows = rows.slice(0, this.limit);
         var post_uris = [];
         var all_addresses = [];
         for (var j = 0; j < rows.length; j++) {
@@ -167,7 +169,7 @@
               var row = rows[l];
               row["comments"] = comment_db[row.site + "/" + row.post_uri];
               var ref1;
-              if (((ref1 = this.filter_post_ids) != null ? ref1.length : void 0) === 1 && row.post_id === parseInt(this.filter_post_ids[0])) {
+              if (((ref1 = this.filter_post_ids) != null ? ref1.length : void 0) === 1 && String(row.post_id) === String(this.filter_post_ids[0])) {
                 row.selected = true;
               }
             }
@@ -264,7 +266,7 @@
       }
       return [
         error,
-        h("div.post-list", this.posts.slice(0, this.limit + 1).map((post) => {
+        h("div.post-list", this.posts.slice(0, this.limit).map((post) => {
           try { return post.render(); } catch (err) {
             Debug.formatException(err);
             return h("div.error", { key: post.row.key }, [_("Post render error:") + " " + err.message]);

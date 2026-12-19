@@ -20,10 +20,7 @@
       // The default tab is decided once the user's follows are known (see
       // update); an explicit tab click locks the choice for the session.
       this.type_chosen = false;
-      // Hub filter pill: menu instance + mergerSiteList cache (hub titles),
-      // same data source pattern as ContentHubs
       this.hub_menu = new Menu();
-      this.hub_sites = null;
       this.update();
     }
 
@@ -55,13 +52,6 @@
       return Page.getHubTitle(address);
     }
 
-    updateHubSites() {
-      Page.cmd("mergerSiteList", true, (sites) => {
-        this.hub_sites = sites;
-        Page.projector.scheduleRender();
-      });
-    }
-
     // Rebuild the items from the current seeded hub list, then toggle
     // (Menu pattern: opened on mousedown, stable handler identity)
     handleHubMenuClick() {
@@ -79,7 +69,6 @@
           };
         })(addresses[i]), addresses[i] === selected);
       }
-      this.updateHubSites();
       menu.toggle();
       return false;
     }
@@ -104,6 +93,13 @@
       // post editor (its "Select user..." / "Create new profile" empty states
       // would duplicate the card) and the "No posts yet" empty state.
       var onboarding = this.onboarding.render();
+      // With no hubs the timeline cannot return anything. Show setup
+      // immediately, even while permission or a first download is pending.
+      var hubs = Object.keys(Page.merged_sites).filter((address) => PostRemoval.allowed(address));
+      if (onboarding && !hubs.length) {
+        if (!Page.on_loaded.resolved) Page.on_loaded.resolve();
+        return h("div#Content.center", [h("div.col-center", [onboarding])]);
+      }
       this.post_list.hide_empty = !!onboarding;
       if (this.post_list.loaded && !Page.on_loaded.resolved) {
         Page.on_loaded.resolve();
@@ -123,9 +119,6 @@
       if (this.need_update) {
         this.log("Updating", this.type);
         this.need_update = false;
-        if (this.hub_sites === null) {
-          this.updateHubSites();
-        }
         this.post_list.noanim = this.noanim;
         this.activity_list.noanim = this.noanim;
         this.new_user_list.need_update = true;
@@ -207,7 +200,7 @@
                 classes: { active: this.type === "followed" }
               }, _("Followed users"))
             ),
-            h("div.feed-hub-wrap", [
+            hubs.length > 1 ? h("div.feed-hub-wrap", [
               h("a.feed-hub-pill", {
                 href: "#Filter+hub",
                 title: _("Filter posts by hub"),
@@ -218,7 +211,7 @@
                 h("span.feed-hub-pill-label", feed_hub ? this.getHubTitle(feed_hub) : _("All hubs"))
               ]),
               this.hub_menu.render(".menu-right")
-            ])
+            ]) : void 0
           ]),
           this.post_list.render()
         ]),

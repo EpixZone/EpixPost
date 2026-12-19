@@ -49,6 +49,7 @@
       if (!window.RemovalPolicy) return false;
       window.RemovalPolicy.refresh().then(() => {
         if (Page.shell && typeof Page.shell.refreshRemovalFeeds === "function") Page.shell.refreshRemovalFeeds();
+        Page.maybeDownloadFirstHub();
         if (Page.site_info && Page.local_storage) Page.checkUser();
         if (Page.content) Page.content.update();
         Page.projector.scheduleRender();

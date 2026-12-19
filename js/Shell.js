@@ -74,9 +74,7 @@
     // xID cert selector. (Moved from the old Head.js)
     handleSelectUserClick() {
       if (Page.site_info.settings.permissions.indexOf("Merger:EpixPost") < 0) {
-        Page.cmd("wrapperPermissionAdd", "Merger:EpixPost", () => {
-          Page.updateSiteInfo(function() { Page.content.update(); });
-        });
+        Page.requestMergerPermission();
       } else {
         Page.cmd("certXid", {});
       }
@@ -341,11 +339,11 @@
         this.renderRail(),
         this.renderTopbar(),
         h("nav.bottomnav", this.getNavItems(false).map(this.renderNavItem)),
-        h("a.fab", {
+        Page.user?.hub && (Page.content === Page.content_feed || Page.content === Page.content_profile) ? h("a.fab", {
           href: "#Compose",
           title: _("New post"),
           onclick: this.handleComposeClick
-        }, h("span.icon.icon-compose")),
+        }, h("span.icon.icon-compose")) : void 0,
         this.composer.render(),
         PostRemoval.renderStatus(),
         this.renderHubSync()

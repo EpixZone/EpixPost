@@ -102,7 +102,8 @@
   function emptySummary(address) {
     return {address: address, rating: null, rating_counts: {g: 0, m: 0, a: 0},
       availability: "unknown", availability_counts: {available: 0, unavailable: 0},
-      stale_availability_count: 0, topics: [], topic_counts: {politics: 0, religion: 0, violence: 0},
+      stale_availability_count: 0, stale_unavailable_count: 0,
+      topics: [], topic_counts: {politics: 0, religion: 0, violence: 0},
       reason_counts: {spam: 0, scam: 0, malware: 0, abuse: 0}, review_count: 0, report_count: 0, evidence: []};
   }
 
@@ -118,8 +119,14 @@
       if (row.reason) { summary.reason_counts[row.reason]++; summary.report_count++; }
       var stale = !!row.availability && row.date_added <= now - AVAILABILITY_DAYS * 86400;
       if (row.availability) {
-        if (stale) summary.stale_availability_count++;
-        else summary.availability_counts[row.availability]++;
+        // Age affects the current availability estimate. Discovery also
+        // respects older unavailable reports until replaced or withdrawn.
+        if (stale) {
+          summary.stale_availability_count++;
+          if (row.availability === "unavailable") summary.stale_unavailable_count++;
+        } else {
+          summary.availability_counts[row.availability]++;
+        }
       }
       summary.evidence.push(Object.assign({}, row, {topics: row.topics.slice(), availability_stale: stale}));
     });

@@ -348,7 +348,7 @@ textarea.autosize.loading { opacity: 0.5; pointer-events: none }
 .checked .checkbox-skin::before { transform: translateX(14px) }
 
 .more {
-	display: block; text-align: center; padding: 12px; color: var(--epix-text-mid); font-size: 14px;
+	box-sizing: border-box; display: block; text-align: center; padding: 12px; color: var(--epix-text-mid); font-size: 14px;
 	font-weight: 600; border-radius: var(--epix-radius-md); margin: 4px 0
 }
 .more:hover { background-color: var(--epix-surface); text-decoration: none; color: var(--epix-accent-text) }
@@ -1016,7 +1016,20 @@ a.img-pill:hover { text-decoration: none; background-color: rgba(2, 2, 2, 0.75) 
 
 /* thread view (?Post/...) */
 .content-thread { justify-content: center }
-.thread-head { display: flex; align-items: center; gap: 8px; margin: 0 0 4px 0 }
+.thread-head {
+	display: flex; align-items: center; gap: 8px; margin-bottom: 4px;
+	position: sticky; top: 0; z-index: 20; background-color: var(--epix-bg);
+	border-bottom: 1px solid var(--epix-border)
+}
+.thread-all { margin-left: auto; padding: 11px 8px; font-size: 14px; font-weight: 600 }
+@media only screen and (max-width: 1023px) {
+	/* Keep a single navigation bar with room for the wrapper button. */
+	#App:has(.thread-head) .topbar { display: none }
+	.thread-head {
+		position: fixed; left: 0; right: 0; top: 0; z-index: 201;
+		height: var(--shell-topbar); padding: 0 80px 0 12px; box-sizing: border-box
+	}
+}
 .thread-back {
 	display: inline-flex; align-items: center; justify-content: center; width: 44px; height: 44px;
 	border-radius: 50%; color: var(--epix-text); flex: none
@@ -1027,27 +1040,54 @@ a.img-pill:hover { text-decoration: none; background-color: rgba(2, 2, 2, 0.75) 
 .post.thread .comment-list { font-size: 15px }
 .thread-branch { border-bottom: 1px solid var(--epix-border); padding: 2px 0 }
 .thread-branch:last-child { border-bottom: none }
-/* ---- threadlines ----------------------------------------------------
-   One rule for every level of nesting, so an answer always sits one step in
-   from what it answers and the line down the left makes the depth readable
-   at a glance. The line is the strong border, not the faint one: at 2px in
-   the faint colour it was almost invisible against the surface, which is
-   what made replies look unrelated to their parent. */
-.comment-children,
-.thread-chain {
-	margin-left: 14px; padding-left: 18px;
-	border-left: 2px solid var(--epix-border-strong);
-	transition: border-color 0.15s
+/* All descendants are siblings in the DOM. Cap the visual indent too,
+   leaving room for text and the reply editor at any conversation depth. */
+.thread-branch { --indent: 22px; --gutter: 8px }
+.comment-children, .thread .comment.nested {
+	margin-inline-start: var(--gutter, 8px); padding-inline-start: 12px;
+	border-inline-start: 2px solid var(--epix-border-strong)
 }
-/* Hovering anywhere in a branch lights its line, so you can see exactly how
-   far a reply belongs - the affordance threaded forums use. */
-.comment-children:hover,
-.thread-chain:hover { border-left-color: var(--epix-accent) }
-/* An inner branch lighting up must not leave its parent's line lit too. */
-.comment-children:hover .comment-children,
-.thread-chain:hover .thread-chain { border-left-color: var(--epix-border-strong) }
-.comment-children .comment-children:hover,
-.thread-chain .thread-chain:hover { border-left-color: var(--epix-accent) }
+.thread .comment[data-depth="2"] { margin-inline-start: calc(var(--gutter) + var(--indent)) }
+.thread .comment[data-depth="3"] { margin-inline-start: calc(var(--gutter) + 2 * var(--indent)) }
+.thread .comment.nested:hover, .thread .comment.nested:focus-within { border-inline-start-color: var(--epix-accent) }
+.thread .comment { scroll-margin-block: calc(var(--shell-topbar) + 16px) }
+.thread .comment:focus { outline: 2px solid var(--epix-focus); outline-offset: 2px; border-radius: var(--epix-radius-sm) }
+.thread .comment.focused:focus { outline: none }
+.thread .comment .icon-reply { opacity: 1 }
+.thread .comment-actions { flex: none }
+.thread .comment .user { flex-wrap: nowrap }
+.thread .comment .user .name { min-width: 0 }
+.reply-parent {
+	display: block; width: fit-content; max-width: 100%; font-size: 12px;
+	overflow: hidden; white-space: nowrap; text-overflow: ellipsis
+}
+.replies-toggle, .thread-context-toggle, .thread-more {
+	display: inline-flex; align-items: center; justify-content: center;
+	background: transparent; border: 0; color: var(--epix-accent-text); cursor: pointer;
+	border-radius: var(--epix-radius-md); padding: 6px 10px;
+	font: 600 13px/1.5 var(--epix-font-sans); min-height: 36px
+}
+.replies-toggle:hover, .thread-context-toggle:hover, .thread-more:hover,
+.replies-toggle[aria-expanded="false"] { background: var(--epix-surface) }
+.replies-toggle:focus-visible, .thread-context-toggle:focus-visible, .thread-more:focus-visible {
+	outline: 2px solid var(--epix-focus); outline-offset: 1px
+}
+.replies-toggle { gap: 7px; font-size: 12px; min-width: 40px; min-height: 30px; padding: 4px 8px }
+.replies-toggle::before {
+	content: ""; width: 6px; height: 6px;
+	border-right: 2px solid currentColor; border-bottom: 2px solid currentColor;
+	transform: rotate(-45deg)
+}
+.replies-toggle[aria-expanded="true"]::before { transform: translateY(-2px) rotate(45deg) }
+.thread-unavailable { color: var(--epix-text-mid); font-size: 13px }
+@media (max-width: 640px) {
+	.thread-branch { --indent: 12px; --gutter: 3px }
+	.thread .comment.nested { padding-inline-start: 7px }
+	.thread .comment .user { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 0 4px }
+	.thread .comment .user .sep { display: none }
+	.thread .comment .user .added { grid-column: 1; overflow: hidden; text-overflow: ellipsis }
+	.thread .comment .comment-actions { grid-area: 1 / 2 / 3 / 3 }
+}
 .comment.focused {
 	background-color: var(--epix-surface); border: 1px solid var(--epix-accent);
 	border-radius: var(--epix-radius-md); padding: 10px 12px; margin: 8px 0
@@ -1157,7 +1197,7 @@ a.img-pill:hover { text-decoration: none; background-color: rgba(2, 2, 2, 0.75) 
 .hub-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0 }
 .hub-status { color: var(--epix-success); flex: none; font-weight: 600 }
 
-.user-notfound { padding: 60px 20px; text-align: center; color: var(--epix-text-low); font-size: 17px }
+.user-notfound { box-sizing: border-box; padding: 60px 20px; text-align: center; color: var(--epix-text-low); font-size: 17px }
 
 /* muted side lists (right column) */
 .users.gray .name { color: var(--epix-text-mid) }
@@ -1403,6 +1443,10 @@ body.loaded.image-open { overflow: hidden }
 @media only screen and (max-width: 640px) {
 	body { font-size: 14px }
 	h1 { font-size: 20px }
+	.feed-tabs-row { flex-wrap: wrap; justify-content: flex-end; gap: 0 }
+	.feed-tabs-row .post-list-type { gap: 0 }
+	.post-list-type a { flex: 1 0 auto; justify-content: center; padding-inline: 8px }
+	.feed-hub-wrap { margin: 0 0 4px 8px; align-self: flex-end }
 	.post { padding: 12px; margin: 10px 0 }
 	.comment-list { margin: 10px -12px -12px -12px; padding: 10px 12px 8px 12px }
 	.post .user .address { display: none }
@@ -1430,7 +1474,9 @@ body.loaded.image-open { overflow: hidden }
 	.button { min-height: 44px }
 	.post .actions .link { min-height: 44px }
 	.post .user .settings { min-height: 44px }
-	.replies-chip { min-height: 44px }
+	.replies-chip, .thread-context-toggle, .thread-more, .replies-toggle { min-height: 44px }
+	.replies-toggle { min-width: 44px }
+	.reply-parent { padding-block: 4px }
 	.comment .icon-reply { padding: 10px 8px }
 	.comment .comment-actions .like { padding: 10px 8px }
 }
@@ -1440,10 +1486,14 @@ body.loaded.image-open { overflow: hidden }
 }
 
 /* Hub metadata is readable before any target content is requested. */
-.hub-community-filters { padding: 18px; margin: 16px 0 24px; border: 1px solid var(--epix-border); border-radius: 12px; }
-.hub-community-filters h2 { font-size: 18px; margin: 0 0 8px; }
+.hub-community-filters { padding: 0 16px; margin: 16px 0 24px; border: 1px solid var(--epix-border); border-radius: 12px; }
+.hub-community-filters summary { padding: 12px 0; font-size: 16px; font-weight: 600; cursor: pointer; }
+.hub-community-filters summary::marker { color: var(--epix-accent-text); }
+.hub-community-filters summary:focus-visible { outline: 2px solid var(--epix-focus); }
 .hub-community-filters p { margin: 8px 0; }
-.hub-filter-options, .hub-community-actions { display: flex; flex-wrap: wrap; gap: 10px 16px; align-items: center; }
+.hub-filter-options { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 190px), 1fr)); gap: 4px 16px; }
+.hub-filter-options label { min-height: 32px; }
+.hub-community-actions { display: flex; flex-wrap: wrap; gap: 10px 16px; align-items: center; }
 .hub-filter { display: inline-flex; align-items: center; gap: 7px; cursor: pointer; line-height: 1.6; }
 .hub-filter input { width: 17px; height: 17px; margin: 0; accent-color: var(--epix-accent); }
 .hub-community { margin: 12px 0; }
@@ -1471,7 +1521,7 @@ body.loaded.image-open { overflow: hidden }
 .theme-dark .hub-community-error { color: #ffc38a; }
 .theme-dark .hub-badge.badge-warning { background: #3f3020; color: #ffc38a; }
 @media (max-width: 600px) {
-  .hub-community-filters { padding: 14px; }
+  .hub-community-filters { padding: 0 12px; }
   .hub-review-modal { max-height: 95vh; width: calc(100vw - 16px); padding: 16px; }
   .hub-review-modal .composer-head { align-items: flex-start; }
   .hub-community-actions .button { white-space: normal; text-align: center; }

@@ -15,7 +15,6 @@
       this.handleCardClick = this.handleCardClick.bind(this);
       this.getHandle = this.getHandle.bind(this);
       this.handleMuteClick = this.handleMuteClick.bind(this);
-      this.handleDownloadClick = this.handleDownloadClick.bind(this);
       this.download = this.download.bind(this);
       this.handleFollowClick = this.handleFollowClick.bind(this);
       this.renderAvatar = this.renderAvatar.bind(this);
@@ -116,14 +115,15 @@
         site: site,
         directory: "data/users/" + user_dir
       };
-      return Page.cmd("dbQuery", ["SELECT * FROM json WHERE site = :site AND directory = :directory LIMIT 1", params], (res) => {
+      return Page.cmd("dbQuery", ["SELECT * FROM json WHERE site = :site AND directory = :directory ORDER BY file_name = 'data.json' DESC LIMIT 1", params], (res) => {
         var params2, row;
-        row = res[0];
+        row = Array.isArray(res) && res[0];
         if (row) {
           if (row.user_name === "") {
             row.user_name = row.cert_user_id;
           }
           row.auth_address = auth_address;
+          row.hub = row.hub || site;
           this.setRow(row);
           return typeof cb === "function" ? cb(row) : void 0;
         } else if (user_dir !== auth_address) {
@@ -131,14 +131,15 @@
             site: site,
             directory: "data/users/" + auth_address
           };
-          return Page.cmd("dbQuery", ["SELECT * FROM json WHERE site = :site AND directory = :directory LIMIT 1", params2], (res2) => {
+          return Page.cmd("dbQuery", ["SELECT * FROM json WHERE site = :site AND directory = :directory ORDER BY file_name = 'data.json' DESC LIMIT 1", params2], (res2) => {
             var row2;
-            row2 = res2[0];
+            row2 = Array.isArray(res2) && res2[0];
             if (row2) {
               if (row2.user_name === "") {
                 row2.user_name = row2.cert_user_id;
               }
               row2.auth_address = auth_address;
+              row2.hub = row2.hub || site;
               this.setRow(row2);
               return typeof cb === "function" ? cb(row2) : void 0;
             } else {
@@ -277,7 +278,7 @@
     // and signs+bumps the user content.json, which propagates the merge.
     // Edits use after_write to display the locally accepted signed record.
     // Existing create/delete callers wait for the publication attempt.
-    savePost(record, site, after_publish, after_write) {
+    savePost(record, site, after_publish, after_write, isCurrent) {
       if (site == null) site = this.hub;
       var container = { "record_format": "epix-orset-1", "post": [record] };
       return Page.cmd("fileWrite", [this.getPath(site) + "/posts.json", Text.fileEncode(container)], (res_write) => {
@@ -287,10 +288,19 @@
           return;
         }
         Page.content.update();
-        return Page.cmd("sitePublish", { "inner_path": this.getPath(site) + "/content.json" }, (res_pub) => {
-          this.log("savePost", res_write, res_pub);
-          if (after_publish) after_publish(res_write);
-        });
+        if (isCurrent && !isCurrent()) {
+          if (after_publish) after_publish(false, true);
+          return;
+        }
+        return this.publishPost(site, after_publish);
+      });
+    }
+
+    // The record is already on disk. A failed publish can be retried without
+    // minting another nonce and creating a duplicate post.
+    publishPost(site, cb) {
+      return Page.cmd("sitePublish", {inner_path: this.getPath(site) + "/content.json"}, (result) => {
+        if (cb) cb(result, true);
       });
     }
 
@@ -341,9 +351,15 @@
       });
     }
 
-    getData(site, cb) {
+    getData(site, cb, onError) {
       return Page.cmd("fileGet", [this.getPath(site) + "/data.json", false], (data) => {
-        data = JSON.parse(data);
+        try {
+          data = JSON.parse(data);
+        } catch (error) {
+          if (onError) return onError();
+          throw error;
+        }
+        if (onError && (!data || typeof data !== "object" || Array.isArray(data))) return onError();
         if (data == null) {
           data = {
             "next_comment_id": 1,
@@ -498,10 +514,9 @@
       if (cb == null) cb = null;
       var container = { "record_format": "epix-orset-1", "post": [record] };
       return Page.cmd("fileWrite", [this.getPath(site) + "/comments.json", Text.fileEncode(container)], (res_write) => {
+        if (typeof cb === "function") cb(res_write, record);
+        if (res_write !== "ok") return;
         Page.content.update();
-        if (typeof cb === "function") {
-          cb(res_write, record);
-        }
         return Page.cmd("sitePublish", { "inner_path": this.getPath(site) + "/content.json" }, (res_pub) => {
           this.log("saveComment", res_write, res_pub);
           if (typeof cb_published === "function") {
@@ -555,9 +570,9 @@
     // version after every one this device has seen. A delete is a signed
     // tombstone, NOT a splice: absence is not deletion on the network.
     // cb(true/false); false when this device holds no such comment.
-    editComment(comment_id, changes, cb) {
+    editComment(comment_id, changes, cb, site = this.hub) {
       if (cb == null) cb = null;
-      return this.getComments(this.hub, (container) => {
+      return this.getComments(site, (container) => {
         var maxClock = 0, orig = null;
         container.post.forEach((r) => {
           if (r.comment_id === comment_id) {
@@ -594,7 +609,7 @@
             if (cb) cb(false);
             return;
           }
-          return this.saveComment(signed, this.hub, (res) => {
+          return this.saveComment(signed, site, (res) => {
             if (cb) cb(res === "ok");
           });
         });
@@ -738,7 +753,7 @@
     // on the Hubs page. The announce lands on the default hub when the user
     // has a profile there (widest audience), otherwise on the user's active
     // hub. One entry per hub address: announcing again replaces the old one.
-    announceHub(hub_address, title, description, cb) {
+    announceHub(hub_address, title, description, cb, isCurrent) {
       if (!PostRemoval.allowed(hub_address)) {
         if (cb) cb({error: PostRemoval.message(PostRemoval.check(hub_address))});
         return;
@@ -760,14 +775,23 @@
       }
       this.log("Announcing hub", hub_address, "on", target);
       if (!PostRemoval.allowed(target)) { if (cb) cb({error: PostRemoval.message(PostRemoval.check(target))}); return; }
+      const stillCurrent = () => {
+        if (!isCurrent || isCurrent()) return true;
+        if (cb) cb({error: _("The account changed before the hub was announced.")});
+        return false;
+      };
+      const readFailed = () => {
+        if (cb) cb({error: _("Could not read your existing profile to announce the hub.")});
+      };
       return this.getData(target, (data) => {
+        if (!stillCurrent()) return;
         if (!PostRemoval.allowed(hub_address) || !PostRemoval.allowed(target)) {
           if (cb) cb({error: _("The hub is unavailable under the current removal policy.")});
           return;
         }
-        if (data.hub_announce == null) {
-          data.hub_announce = [];
-        }
+        if (data.hub_announce == null) data.hub_announce = [];
+        if (!Array.isArray(data.hub_announce) ||
+            data.hub_announce.some(entry => !entry || typeof entry.address !== "string")) return readFailed();
         var row = {
           "address": hub_address,
           "title": title,
@@ -784,43 +808,29 @@
         if (!replaced) {
           data.hub_announce.push(row);
         }
-        return this.save(data, target, null, (res) => {
-          if (cb) {
-            return cb(res);
-          }
-        });
-      });
+        return this.save(data, target, null, cb, stillCurrent);
+      }, readFailed);
     }
 
-    checkContentJson(cb) {
-      if (cb == null) {
-        cb = null;
-      }
+    checkContentJson(cb, isCurrent) {
       return Page.cmd("fileGet", [this.getPath(this.hub) + "/content.json", false], (res) => {
-        var content_json;
-        content_json = JSON.parse(res);
-        if (content_json.optional) {
-          return cb(true);
-        }
+        if (isCurrent && !isCurrent()) return cb(false);
+        let content_json;
+        try { content_json = JSON.parse(res); }
+        catch { return cb(false); }
+        if (!content_json || typeof content_json !== "object" || Array.isArray(content_json)) return cb(false);
+        if (content_json.optional) return cb("ok");
         content_json.optional = "(?!avatar).*jpg";
-        return Page.cmd("fileWrite", [this.getPath(this.hub) + "/content.json", Text.fileEncode(content_json)], (res_write) => {
-          return cb(res_write);
-        });
+        return Page.cmd("fileWrite", [this.getPath(this.hub) + "/content.json", Text.fileEncode(content_json)], cb);
       });
     }
 
-    fileWrite(file_name, content_base64, cb) {
-      if (cb == null) {
-        cb = null;
-      }
-      if (!content_base64) {
-        return typeof cb === "function" ? cb(null) : void 0;
-      }
-      return this.checkContentJson(() => {
-        return Page.cmd("fileWrite", [this.getPath(this.hub) + "/" + file_name, content_base64], (res_write) => {
-          return typeof cb === "function" ? cb(res_write) : void 0;
-        });
-      });
+    fileWrite(file_name, content_base64, cb, isCurrent) {
+      return this.checkContentJson((result) => {
+        if (result !== "ok") return cb(result);
+        if (isCurrent && !isCurrent()) return cb(false);
+        return Page.cmd("fileWrite", [this.getPath(this.hub) + "/" + file_name, content_base64], cb);
+      }, isCurrent);
     }
 
     // One-time-ish migration of legacy data.json `post[]` into posts.json.
@@ -878,16 +888,7 @@
       });
     }
 
-    post(body, meta, image_base64, cb) {
-      if (meta == null) {
-        meta = null;
-      }
-      if (image_base64 == null) {
-        image_base64 = null;
-      }
-      if (cb == null) {
-        cb = null;
-      }
+    post(body, meta, image_base64, cb, isCurrent) {
       // A new post is a fresh signed record. The node fills in `author` and the
       // derived immutable `post_id`, then signs it; savePost union-merges it
       // into posts.json (never overwriting other posts) and publishes.
@@ -903,20 +904,22 @@
         record["meta"] = Text.jsonEncode(meta);
       }
       return Page.cmd("recordSign", [record], (signed) => {
-        if (!signed || signed.error) {
-          if (cb) cb(signed);
+        if (!signed || signed.error || signed.post_id == null || (isCurrent && !isCurrent())) {
+          if (cb) cb(false);
           return;
         }
-        var afterImage = () => {
-          return this.savePost(signed, this.hub, (res) => {
-            if (cb) cb(res);
-          });
+        var afterImage = (result) => {
+          if (result !== "ok" || (isCurrent && !isCurrent())) {
+            if (cb) cb(false);
+            return;
+          }
+          return this.savePost(signed, this.hub, cb, null, isCurrent);
         };
         // The image is keyed by the node-derived post_id.
         if (image_base64) {
-          return this.fileWrite(signed.post_id + ".jpg", image_base64, afterImage);
+          return this.fileWrite(signed.post_id + ".jpg", image_base64, afterImage, isCurrent);
         }
-        return afterImage();
+        return afterImage("ok");
       });
     }
 
@@ -993,11 +996,6 @@
           return Page.updateSiteInfo();
         });
       }
-    }
-
-    handleDownloadClick(e) {
-      this.download();
-      return false;
     }
 
     handleMuteClick(e) {

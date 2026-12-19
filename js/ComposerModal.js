@@ -1,4 +1,5 @@
 (function() {
+  function focusInput(element) { element.focus(); }
 
   // Shared post composer (rail Post button, mobile FAB and the fake input on
   // the feed all open it via Page.composer.open()). Desktop: centered modal;
@@ -20,22 +21,36 @@
       this.handlePostSubmit = this.handlePostSubmit.bind(this);
       this.render = this.render.bind(this);
       this.visible = false;
-      this.submitting = false;
-      this.selected_hub = null;
       this.char_limit = 5000;
-      // A magnet link the user attaches to stream open-licensed video. Kept as a
-      // plain string on meta.magnet; the reader's PostMeta renders the player.
-      this.magnet = "";
-      this.show_magnet = false;
-      this.field_post = new Autosize({
-        placeholder: _("What's happening?"),
-        "class": "postfield",
-        oninput: this.handleInput
-      });
-      this.upload = new Uploadable(this.handleUpload);
-      this.upload.resize_width = 900;
-      this.upload.resize_height = 700;
-      this.image = new ImagePreview();
+      this.drafts = new Map();
+      this.startNewPost = this.startNewPost.bind(this);
+    }
+
+    identity() {
+      return Page.getUserIdentity ? Page.getUserIdentity() : Page.user?.auth_address;
+    }
+
+    newDraft(identity) {
+      const draft = {
+        identity, hub: null, image: new ImagePreview(), magnet: "", show_magnet: false,
+        field: new Autosize({
+          placeholder: _("What's happening?"),
+          "class": "postfield",
+          oninput: this.handleInput
+        })
+      };
+      this.drafts.set(identity, draft);
+      return draft;
+    }
+
+    get field_post() { return this.draft.field; }
+
+    startNewPost() {
+      if (!this.field_post.loading) {
+        this.drafts.delete(this.draft.identity);
+        this.open();
+      }
+      return false;
     }
 
     open() {
@@ -50,15 +65,14 @@
         return;
       }
       this.visible = true;
-      // Preselection: the feed's hub filter wins when the user has a profile
-      // on that hub, else the previous pick if still valid, else the default
-      // hub (Page.user.hub)
-      var settings = Page.local_storage != null ? Page.local_storage.settings : void 0;
-      var feed_hub = settings != null ? settings.feed_hub : void 0;
-      if (feed_hub && Page.user_hubs[feed_hub]) {
-        this.selected_hub = feed_hub;
-      } else if (!this.selected_hub || !Page.user_hubs[this.selected_hub]) {
-        this.selected_hub = Page.user.hub;
+      // Returning to a draft must never move it to a different account or
+      // destination just because the reader changed the feed filter.
+      const identity = this.identity();
+      this.draft = this.drafts.get(identity) || this.newDraft(identity);
+      const draft = this.draft;
+      if (!draft.field.attrs.value && !draft.image.base64uri && !draft.magnet) {
+        const feedHub = Page.local_storage?.settings?.feed_hub;
+        draft.hub = feedHub && Page.user_hubs[feedHub] ? feedHub : Page.user.hub;
       }
       Page.projector.scheduleRender();
       setTimeout((() => {
@@ -93,51 +107,61 @@
     }
 
     handleUpload(base64uri, width, height) {
-      this.image.base64uri = base64uri;
-      this.image.width = width;
-      this.image.height = height;
+      const draft = this.draft;
+      if (draft.field.loading || draft.saved) return;
+      const image = draft.image = new ImagePreview();
+      Object.assign(image, {base64uri, width, height});
       this.upload.getPreviewData(base64uri, 10, 10, (preview_data) => {
-        this.image.preview_data = preview_data;
+        image.preview_data = preview_data;
         Page.projector.scheduleRender();
       });
       Page.projector.scheduleRender();
     }
 
     handleUploadClick() {
-      this.upload.handleUploadClick();
+      const draft = this.draft;
+      if (draft.field.loading || draft.saved) return false;
+      // The native picker and image resize can finish after an account switch.
+      const upload = this.upload = new Uploadable((...args) => {
+        if (this.draft === draft && this.upload === upload) this.handleUpload(...args);
+      });
+      upload.resize_width = 900;
+      upload.resize_height = 700;
+      upload.handleUploadClick();
       return false;
     }
 
     handleImageClose() {
-      this.image.height = 0;
-      this.image.base64uri = "";
+      if (this.field_post.loading || this.draft.saved) return false;
+      this.draft.image = new ImagePreview();
       Page.projector.scheduleRender();
       return false;
     }
 
-    // Toggle the magnet input row (an inline field, not a prompt() - the xite
-    // iframe is sandboxed without allow-modals, so prompt/alert are blocked).
     handleMagnetClick() {
-      this.show_magnet = !this.show_magnet;
+      if (this.field_post.loading || this.draft.saved) return false;
+      this.draft.show_magnet = !this.draft.show_magnet;
       Page.projector.scheduleRender();
       return false;
     }
 
     handleMagnetInput(e) {
-      this.magnet = e.target.value.trim();
+      this.draft.magnet = e.target.value.trim();
       Page.projector.scheduleRender();
     }
 
     handleMagnetClose() {
-      this.magnet = "";
-      this.show_magnet = false;
+      if (this.field_post.loading || this.draft.saved) return false;
+      this.draft.magnet = "";
+      this.draft.show_magnet = false;
       Page.projector.scheduleRender();
       return false;
     }
 
     handleHubChange(e) {
-      if (!PostRemoval.notify(e.target.value)) return;
-      this.selected_hub = e.target.value;
+      if (this.field_post.loading || this.draft.saved || !PostRemoval.notify(e.target.value)) return;
+      this.draft.hub = e.target.value;
+      this.draft.error = null;
       Page.projector.scheduleRender();
     }
 
@@ -148,84 +172,93 @@
     // Posting to a hub other than the default one uses a temporary User
     // bound to that hub's row, so user.post writes into the right merged site.
     getPostUser() {
-      if (this.selected_hub && this.selected_hub !== Page.user.hub && Page.user_hubs[this.selected_hub]) {
-        var user = new User({
-          hub: this.selected_hub,
-          auth_address: Page.user.auth_address
-        });
-        user.row = Page.user_hubs[this.selected_hub];
-        return user;
-      }
-      return Page.user;
+      const {identity, hub} = this.draft;
+      if (identity !== this.identity() || !this.canPostTo(hub)) return null;
+      if (hub === Page.user.hub) return Page.user;
+      const user = new User({hub, auth_address: Page.user.auth_address});
+      user.row = Page.user_hubs[hub];
+      return user;
+    }
+
+    canPostTo(hub) {
+      return Page.user?.hub && Page.user_hubs[hub] && Page.canJoinHub(hub) &&
+        !Page.local_storage?.settings?.removed_hubs?.[hub];
     }
 
     handlePostSubmit() {
-      if (!PostRemoval.notify(this.selected_hub || (Page.user && Page.user.hub))) return false;
-      if (this.submitting) {
+      const draft = this.draft;
+      if (!this.visible || draft.field.loading || !PostRemoval.notify(draft.hub)) return false;
+      const user = this.getPostUser();
+      if (!user) {
+        draft.error = _("The account or hub changed. Check your selection and try again.");
+        Page.projector.scheduleRender();
         return false;
       }
-      var value = this.field_post.attrs.value || "";
-      // Accept a magnet link or a direct .torrent URL (the node resolves both).
-      var has_magnet = !!(this.magnet && (this.magnet.indexOf("magnet:?") === 0 || /^https?:\/\//i.test(this.magnet)));
-      if (!value.trim() && !this.image.base64uri && !has_magnet) {
-        return false;
-      }
-      this.submitting = true;
-      this.field_post.loading = true;
-      Page.projector.scheduleRender();
-      var meta = null;
-      if (this.image.height) {
-        meta = {img: this.image.preview_data};
-      }
-      if (has_magnet) {
-        meta = meta || {};
-        meta.magnet = this.magnet;
-      }
-      var img_data = this.image.base64uri ? this.image.base64uri.replace(/.*base64,/, "") : null;
-      this.getPostUser().post(value, meta, img_data, (res) => {
-        this.submitting = false;
-        this.field_post.loading = false;
-        if (res) {
-          this.field_post.setValue("");
-          this.image = new ImagePreview();
-          this.magnet = "";
-          this.show_magnet = false;
-          this.close();
-        }
-        setTimeout((function() {
+      const value = draft.field.attrs.value || "";
+      const {image, magnet, hub, identity} = draft;
+      const hasMagnet = magnet && /^(magnet:\?|https?:\/\/)/i.test(magnet);
+      if (!value.trim() && !image.base64uri && !hasMagnet) return false;
+      if (image.base64uri && !image.preview_data) return false;
+      const generation = Page.user_identity_generation;
+      const isCurrent = () => identity === this.identity() && generation === Page.user_identity_generation &&
+        this.canPostTo(hub);
+      draft.field.loading = true;
+      draft.error = null;
+      const done = (result, saved) => {
+        draft.field.loading = false;
+        if (result === "ok") {
+          this.drafts.delete(identity);
+          if (draft === this.draft) this.close();
           Page.content.update();
-        }), 100);
-      });
+        } else {
+          draft.saved = saved;
+          draft.error = saved ? _("Saved locally. Retry publishing this post without creating another copy.") :
+            _("Could not save your post. Your draft is still here.");
+        }
+        Page.projector.scheduleRender();
+      };
+      if (draft.saved) {
+        user.publishPost(hub, done);
+      } else {
+        const meta = {};
+        if (image.base64uri) meta.img = image.preview_data;
+        if (hasMagnet) meta.magnet = magnet;
+        const data = image.base64uri ? image.base64uri.replace(/.*base64,/, "") : null;
+        user.post(value, Object.keys(meta).length ? meta : null, data, done, isCurrent);
+      }
       return false;
     }
 
     renderHubSelect() {
-      var hubs = Object.keys(Page.user_hubs || {}).filter((address) => PostRemoval.allowed(address));
-      if (hubs.length <= 1) {
-        return void 0;
-      }
+      const draft = this.draft;
+      const hubs = Object.keys(Page.user_hubs || {}).filter((address) => PostRemoval.allowed(address));
+      const selected = hubs.includes(draft.hub);
+      // A feed may show a seeded hub where the reader has no posting profile.
+      // Make the actual destination visible even when it is the only choice.
+      const feedHub = Page.local_storage?.settings?.feed_hub;
+      if (selected && hubs.length === 1 && (!feedHub || feedHub === draft.hub)) return void 0;
       return h("select.hub-select", {
         title: _("Post to hub"),
-        value: this.selected_hub,
+        value: selected ? draft.hub : "",
+        disabled: draft.field.loading || !!draft.saved,
         onchange: this.handleHubChange
-      }, hubs.map((address) => {
-        return h("option", {
-          key: address,
-          value: address,
-          selected: address === this.selected_hub
-        }, this.getHubTitle(address));
-      }));
+      }, [
+        !selected ? h("option", {key: "missing", value: "", disabled: true, selected: true}, _("Choose a hub")) : void 0,
+        hubs.map((address) => h("option", {
+          key: address, value: address, selected: address === draft.hub
+        }, this.getHubTitle(address)))
+      ]);
     }
 
     render() {
-      if (!this.visible) {
-        return void 0;
-      }
+      const draft = this.draft;
+      if (!this.visible || draft.identity !== this.identity()) return void 0;
+      draft.field.attrs.disabled = !!draft.saved;
       // Constructed before the language file loads: re-resolve on render
       this.field_post.attrs.placeholder = _("What's happening?");
       var value = this.field_post.attrs.value || "";
       return h("div.composer-scrim", {
-        key: "composer",
+        key: draft,
         onclick: this.handleScrimClick
       }, [
         h("div.composer-modal", [
@@ -240,16 +273,19 @@
               href: "#Post",
               onclick: this.handlePostSubmit,
               classes: {
-                loading: this.submitting
+                loading: draft.field.loading || !!(draft.image.base64uri && !draft.image.preview_data)
               }
-            }, _("Post"))
+            }, draft.saved ? _("Retry") : _("Post"))
           ]),
+          draft.error ? h("p.hub-community-error", {role: "alert"}, [
+            draft.error, draft.saved ? h("button.button.button-small", {type: "button", onclick: this.startNewPost}, _("New post")) : void 0
+          ]) : void 0,
           h("div.composer-body", [
             Page.user && Page.user.hub ? Page.user.renderAvatar(undefined, 44) : void 0,
             h("div.composer-field", this.field_post.render())
           ]),
-          this.image.base64uri ? h("div.image", {
-            style: "aspect-ratio: " + this.image.width + " / " + this.image.height + "; background-image: url(" + this.image.base64uri + ")"
+          draft.image.base64uri ? h("div.image", {
+            style: "aspect-ratio: " + draft.image.width + " / " + draft.image.height + "; background-image: url(" + draft.image.base64uri + ")"
           }, [
             h("a.close.icon.icon-close", {
               href: "#Remove",
@@ -257,15 +293,16 @@
               onclick: this.handleImageClose
             })
           ]) : void 0,
-          this.show_magnet ? h("div.magnet-row", [
+          draft.show_magnet ? h("div.magnet-row", [
             h("input.magnet-input", {
               type: "text",
               placeholder: "magnet:?xt=…  or  https://…/video.torrent",
-              value: this.magnet,
+              value: draft.magnet,
+              disabled: draft.field.loading || !!draft.saved,
               oninput: this.handleMagnetInput,
-              afterCreate: function(el) { el.focus(); }
+              afterCreate: focusInput
             }),
-            this.magnet ? h("a.icon.icon-close.magnet-clear", {
+            draft.magnet ? h("a.icon.icon-close.magnet-clear", {
               href: "#Clear",
               title: _("Remove magnet"),
               onclick: this.handleMagnetClose
@@ -281,7 +318,7 @@
               href: "#Magnet",
               title: _("Attach a video by magnet link"),
               classes: {
-                active: this.show_magnet || !!this.magnet
+                active: draft.show_magnet || !!draft.magnet
               },
               onclick: this.handleMagnetClick
             }),

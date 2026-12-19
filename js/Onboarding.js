@@ -14,44 +14,25 @@
       this.render = this.render.bind(this);
     }
 
-    // Setup state machine:
-    //  step 1: "Merger:EpixPost" permission not granted yet
-    //  step 2: permission ok, but no certificate selected
-    //  step 3: certificate ok, but no profile on any complete hub
-    //  step 4: everything ready, the card renders nothing
     getState() {
-      if (!Page.site_info || !Page.site_info.settings) {
-        return null;
-      }
-      var state = {};
-      state.perm = Page.site_info.settings.permissions.indexOf("Merger:EpixPost") >= 0;
-      state.cert = Page.site_info.cert_user_id;
-      state.cert_is_xid = state.cert ? /@xid(\.epix)?$/.test(state.cert) : false;
-      state.profile = (Page.user != null ? Page.user.hub : void 0) ? true : false;
-      state.hub_connected = this.isHubConnected();
-      if (!state.perm) {
-        state.step = 1;
-      } else if (!state.cert) {
-        state.step = 2;
-      } else if (!state.profile) {
-        state.step = 3;
-      } else {
-        state.step = 4;
-      }
-      return state;
+      if (!Page.site_info || !Page.site_info.settings) return null;
+      var perm = Page.site_info.settings.permissions.includes("Merger:EpixPost");
+      var connected = this.isHubConnected();
+      var address = Page.firstHubAddress();
+      var download = address && PostRemoval.allowed(address) && Page.getHubDownload(address);
+      return {
+        perm: perm,
+        cert: Page.site_info.cert_user_id,
+        profile: !!Page.user?.hub,
+        hub_connected: connected,
+        downloading: perm && !connected && Page.hubSyncActive(),
+        failure: !connected && download && (download.state === "error" || download.state === "unavailable") ? download.message : null,
+        reports_error: perm && !connected && Page.content_hubs.community.error
+      };
     }
 
-    // Hub selection is explicit. Partial downloads are not ready to join.
     isHubConnected() {
-      return Object.values(Page.merged_sites || {}).some((site) => Page.isHubReady(site));
-    }
-
-    // Background work the user only has to wait for; shown as a spinner row.
-    getStatus(state) {
-      if (state.perm && !state.hub_connected) {
-        return Page.hubSyncActive() ? _("Downloading your selected hub...") : null;
-      }
-      return null;
+      return Object.keys(Page.merged_sites || {}).some((address) => Page.canJoinHub(address));
     }
 
     // One stable handler for the primary CTA (maquette requires the handler
@@ -66,11 +47,11 @@
         // visitor who dismissed that dialog.
         Page.requestMergerPermission();
       } else if (!state.hub_connected) {
-        Page.setUrl("?Hubs");
+        Page.navigate("?Hubs");
       } else if (!state.cert) {
         Page.cmd("certXid", {});
       } else if (!state.profile) {
-        Page.setUrl("?Create+profile");
+        Page.navigate("?Create+profile");
       }
       return false;
     }
@@ -96,11 +77,10 @@
 
     render() {
       var state = this.getState();
-      if (!state || state.step === 4) {
-        return null;
-      }
-      var status = this.getStatus(state);
-      var show_cta = state.step !== 4;
+      if (!state || (state.perm && state.profile)) return null;
+      var action = !state.perm ? _("Enable data merging")
+        : !state.hub_connected ? _("View hubs")
+        : !state.cert ? _("Choose your xID") : _("Create profile");
       return h("div.onboarding", [
         h("div.onboarding-head", [
           h("img.onboarding-logo", {src: "img/logo.svg", alt: ""}),
@@ -111,26 +91,24 @@
           _("Your posts live on hubs: shared sites that you and other users seed together.")
         ]),
         h("div.onboarding-steps", [
-          // Hub selection happens before any hub content is requested.
           this.renderStep(1, _("Enable data merging"), state.perm, !state.perm),
-          this.renderStep(2, _("Choose a hub"), state.hub_connected, state.perm && !state.hub_connected),
-          this.renderStep(3, _("Choose your xID"), state.step === 4, state.perm && state.hub_connected)
+          this.renderStep(2, _("Connect to a hub"), state.hub_connected, state.perm && !state.hub_connected),
+          this.renderStep(3, state.cert ? _("Create profile") : _("Choose your xID"), state.profile, state.perm && state.hub_connected)
         ]),
-        status ? h("div.onboarding-status", [
+        state.downloading ? h("div.onboarding-status", {key: "sync", role: "status"}, [
           h("span.spinner"),
-          h("span.onboarding-status-text", status)
-        ]) : void 0,
+          h("span.onboarding-status-text", _("Downloading") + " " + Page.getHubTitle(Page.hub_sync.address) + "…")
+        ]) : state.failure ? h("p.hub-community-error", {key: "failure", role: "status"}, state.failure)
+          : state.reports_error ? h("p.hub-community-error", {key: "reports-error", role: "alert"}, [
+            state.reports_error, " ",
+            h("button.button.button-small", {type: "button", onclick: Page.content_hubs.community.handleReload}, _("Retry reports"))
+          ]) : void 0,
         h("div.onboarding-actions", [
-          show_cta ? h("a.button.button-submit.onboarding-cta", {
+          h("a.button.button-submit.onboarding-cta", {
             key: "cta",
-            href: "#Get+started",
+            href: state.perm && !state.hub_connected ? "?Hubs" : "#Get+started",
             onclick: this.handleCtaClick
-          }, state.perm && !state.hub_connected ? _("Choose a hub") : (state.cert && !state.profile ? _("Create profile") : _("Get started"))) : void 0,
-          state.step === 3 && !state.cert_is_xid ? h("a.link.onboarding-link", {
-            key: "create-profile",
-            href: "?Create+profile",
-            onclick: Page.handleLinkClick
-          }, _("Create profile")) : void 0,
+          }, action),
           h("a.link.onboarding-link", {
             key: "xid-info",
             href: "#What+is+an+xID",

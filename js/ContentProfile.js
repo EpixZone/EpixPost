@@ -33,7 +33,7 @@
     }
 
     renderNotSeeded() {
-      return h("div#Content.center." + this.auth_address, [
+      return h("div#Content.center.content-profile", [
         h("div.col-left", [
           h("div.users", [
             h("div.user.card.profile", [
@@ -59,10 +59,7 @@
           h("div.post-list-empty.thread-notseeded", [
             h("h2", _("This user's profile is on a hub you don't seed yet")),
             h("p", _("Download the hub to see their posts.")),
-            h("a.button.button-submit", {
-              href: "#Add+site",
-              onclick: this.user.handleDownloadClick
-            }, _("Download hub"))
+            Page.content_hubs.renderLinkedDownload(this.hub)
           ])
         ])
       ]);
@@ -142,16 +139,18 @@
 
     setUser(hub, auth_address) {
       var user_dir;
+      var changed = this.hub !== hub || this.auth_address !== auth_address;
       this.hub = hub;
       this.auth_address = auth_address;
       this.loaded = false;
       this.log("setUser", this.hub, this.auth_address);
       user_dir = this.getUserDir();
-      if (!this.post_list || this.post_list.directories[0] !== "data/users/" + user_dir) {
+      if (changed || !this.post_list || this.post_list.directories[0] !== "data/users/" + user_dir) {
         this.post_list = new PostList();
         this.activity_list = new ActivityList();
         this.user_list = new UserList();
         this.user = new User();
+        this.owned = false;
         this.post_list.directories = ["data/users/" + user_dir];
         this.user_list.followed_by = this.user;
         this.user_list.limit = 50;
@@ -212,20 +211,31 @@
     }
 
     resolveAndFinish() {
+      const user = this.user;
       return Page.resolveXidProfiles([this.auth_address], () => {
-        this.user.xid_profile = Page.xid_profiles[this.auth_address];
+        if (user !== this.user) return;
+        user.xid_profile = Page.xid_profiles[this.auth_address];
+        // A raw address in an older link may resolve to a named directory
+        // after the first lookup. Retarget the profile and its timeline once.
+        const directory = "data/users/" + this.getUserDir();
+        if (this.post_list.directories[0] !== directory) {
+          this.post_list.directories = [directory];
+          this.need_update = true;
+        }
+        this.loaded = true;
         Page.projector.scheduleRender();
-        return this.loaded = true;
       });
     }
 
     queryProfileStats() {
+      const user = this.user;
       var user_dir;
       Page.cmd("dbQuery", [
         "SELECT COUNT(*) AS cnt FROM follow WHERE auth_address = :addr", {
           addr: this.auth_address
         }
       ], (res) => {
+        if (user !== this.user) return;
         var ref;
         this.follower_count = (res != null ? (ref = res[0]) != null ? ref.cnt : void 0 : void 0) || 0;
         return Page.projector.scheduleRender();
@@ -236,6 +246,7 @@
           dir: "data/users/" + user_dir
         }
       ], (res) => {
+        if (user !== this.user) return;
         var ref;
         this.following_count = (res != null ? (ref = res[0]) != null ? ref.cnt : void 0 : void 0) || 0;
         return Page.projector.scheduleRender();
@@ -245,6 +256,7 @@
           dir: "data/users/" + user_dir
         }
       ], (res) => {
+        if (user !== this.user) return;
         var ref;
         this.post_count = (res != null ? (ref = res[0]) != null ? ref.cnt : void 0 : void 0) || 0;
         return Page.projector.scheduleRender();
@@ -277,43 +289,25 @@
         this.queryProfileStats();
         this.user.auth_address = this.auth_address;
         this.user.hub = this.hub;
-        this.user.get(this.hub, this.auth_address, (res) => {
-          var base, ref3;
-          if (res) {
-            this.owned = this.user.auth_address === ((ref3 = Page.user) != null ? ref3.auth_address : void 0);
-            if (this.owned && !this.post_create) {
-              this.post_create = new PostCreate();
-            }
-          } else {
-            // No profile row in the db: keep a minimal row so the not-seeded
-            // card can render, or fall through to "User not found or muted".
-            if ((base = this.user).row == null) {
-              base.row = {};
-            }
-            this.user.row.auth_address = this.auth_address;
-            this.user.row.hub = this.hub;
-            this.owned = this.auth_address === ((ref3 = Page.user) != null ? ref3.auth_address : void 0);
-            if (this.owned && !this.post_create) {
-              this.post_create = new PostCreate();
-            }
-          }
-          return this.resolveAndFinish();
+        const user = this.user;
+        user.get(this.hub, this.auth_address, (res) => {
+          if (user !== this.user) return;
+          if (!res && !user.row) user.row = {auth_address: this.auth_address, hub: this.hub};
+          this.owned = !!Page.user?.hub && user.auth_address === Page.user.auth_address;
+          if (this.owned && !this.post_create) this.post_create = new PostCreate();
+          this.resolveAndFinish();
         });
       }
-      if (!this.hasUserIdentity()) {
-        if (this.loaded) {
-          return h("div#Content.center." + this.auth_address, [h("div.user-notfound", _("User not found or muted"))]);
-        } else {
-          return h("div#Content.center." + this.auth_address, []);
-        }
-      }
-      if (!Page.merged_sites[this.hub]) {
-        return this.renderNotSeeded();
+      if (!this.hasUserIdentity() && !this.loaded) return h("div#Content.center.content-profile");
+      if (!Page.merged_sites[this.hub] || !this.hasUserIdentity()) {
+        if (!Page.on_loaded.resolved) Page.on_loaded.resolve();
+        if (!Page.merged_sites[this.hub]) return this.renderNotSeeded();
+        return h("div#Content.center.content-profile", [h("div.user-notfound", _("User not found or muted"))]);
       }
       if (this.post_list.loaded && !Page.on_loaded.resolved) {
         Page.on_loaded.resolve();
       }
-      return h("div#Content.center." + this.auth_address, [
+      return h("div#Content.center.content-profile", [
         h("div.col-left", {
           classes: {
             faded: this.filter_post_id

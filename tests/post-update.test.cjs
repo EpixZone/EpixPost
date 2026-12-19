@@ -247,3 +247,240 @@ for (const props of [{}, { animate_noanim: false }]) {
     assert.equal(f.listeners.transitionend, undefined);
   });
 }
+
+function replyChain(item, length) {
+  item.item_list.thread_mode = true;
+  item.row.comments = Array.from({ length }, (_, i) => ({
+    ...comment(i + 1), reply_to: i ? "bob_" + i : null
+  }));
+}
+
+function nodes(view, selector) {
+  if (Array.isArray(view)) return Array.from(view).flatMap(node => nodes(node, selector));
+  if (!view) return [];
+  const matches = view.vnodeSelector === selector ? [view] : [];
+  return matches.concat(nodes(view.children, selector));
+}
+
+function replyIds(item) {
+  return nodes(item.render(), "div.comment").map(node => node.properties.id);
+}
+
+test("deep threads render inline at a bounded width and keep sibling branches separate", () => {
+  const f = fixture();
+  const item = post(f);
+  replyChain(item, 12);
+  item.row.comments.push({ ...comment(13), reply_to: "bob_1" }, comment(14));
+  const view = item.render();
+  const branches = nodes(view, "div.thread-branch");
+  assert.equal(branches.length, 2);
+  assert.equal(branches[0].children.length, 13, "descendants share a flat branch");
+  const rows = nodes(view, "div.comment");
+  assert.equal(rows[11].properties["data-depth"], "3");
+  assert.equal(rows[12].properties["data-depth"], "1");
+  assert.equal(nodes(rows[11], "a.reply-parent")[0].properties.href, "?Post/epix1hub/bob/1/bob_11");
+  const toggle = nodes(rows[1], "button.replies-toggle")[0];
+  assert.equal(toggle.properties["aria-expanded"], "true");
+  assert.equal(toggle.text, "10");
+  const state = item.getCommentState("bob_4");
+  state.open = true;
+  state.field.attrs.value = "Keep this draft";
+  f.mount(item.render);
+  toggle.properties.onclick();
+  f.render();
+  assert.deepEqual(replyIds(item), ["bob_1", "bob_2", "bob_13", "bob_14"]);
+  toggle.properties.onclick();
+  f.render();
+  assert.equal(replyIds(item).length, 14);
+  assert.equal(state.field.node.value, "Keep this draft");
+  f.assertResponsive();
+});
+
+test("focused replies show one parent, expandable history and only their own branch", () => {
+  const f = fixture();
+  const item = post(f);
+  replyChain(item, 9);
+  item.row.comments.push({ ...comment(10), reply_to: "bob_2" });
+  item.item_list.focus_uri = "bob_7";
+  f.mount(item.render);
+  assert.deepEqual(replyIds(item), ["bob_6", "bob_7", "bob_8", "bob_9"]);
+  const rows = nodes(item.render(), "div.comment");
+  assert.equal(rows[1].properties.classes.focused, true);
+  assert.equal(rows[1].properties.tabindex, "-1");
+  assert.equal(rows[1].properties["data-depth"], "0");
+  assert.equal(nodes(item.render(), "textarea.autosize").length, 0, "no misleading post-level composer");
+  const toggle = nodes(item.render(), "button.thread-context-toggle")[0];
+  toggle.properties.onclick();
+  f.render();
+  assert.equal(replyIds(item).length, 9);
+  toggle.properties.onclick();
+  f.render();
+  assert.deepEqual(replyIds(item), ["bob_6", "bob_7", "bob_8", "bob_9"]);
+  item.item_list.focus_uri = "bob_missing";
+  f.render();
+  assert.equal(replyIds(item).length, 10);
+  assert.equal(nodes(item.render(), "p.thread-unavailable").length, 1);
+  f.assertResponsive();
+});
+
+test("reply parent links move focus in place and preserve modified link clicks", () => {
+  const f = fixture();
+  const item = post(f);
+  replyChain(item, 3);
+  const parentLink = nodes(item.render(), "a.reply-parent")[1];
+  const events = [];
+  f.context.document.getElementById = id => ({
+    focus() { events.push("focus " + id); },
+    scrollIntoView(options) { events.push(options.block); }
+  });
+  const event = { currentTarget: { getAttribute: name => parentLink.properties[name] } };
+  assert.equal(parentLink.properties.onclick({ ...event, ctrlKey: true }), true);
+  assert.equal(parentLink.properties.onclick(event), false);
+  assert.deepEqual(events, ["focus bob_2", "center"]);
+});
+
+test("very long branches have stack-safe counts, paging and direct access to the last reply", () => {
+  const f = fixture();
+  const item = post(f);
+  replyChain(item, 15000);
+  item.item_list.thread_mode = false;
+  assert.equal(nodes(item.render(), "a.replies-chip.link")[0].text, "14999 replies");
+  item.item_list.thread_mode = true;
+  const view = item.render();
+  assert.equal(nodes(view, "div.comment").length, 50);
+  nodes(view, "button.thread-more")[0].properties.onclick();
+  assert.equal(replyIds(item).length, 100);
+  item.item_list.focus_uri = "bob_15000";
+  assert.deepEqual(replyIds(item), ["bob_14999", "bob_15000"]);
+});
+
+test("malformed reply targets and cycles cannot lose rows or create duplicate controls", () => {
+  const f = fixture();
+  const item = post(f);
+  item.item_list.thread_mode = true;
+  item.row.comments = [
+    { ...comment(1), reply_to: "bob_2" }, { ...comment(2), reply_to: "bob_1" },
+    { ...comment(3), reply_to: "bob_3" }, { ...comment(4), reply_to: "__proto__" },
+    { ...comment(5), reply_to: "constructor" }, { ...comment(5), reply_to: "bob_missing" },
+    null, { comment_id: 6 }
+  ];
+  assert.deepEqual(replyIds(item).sort(), ["bob_1", "bob_2", "bob_3", "bob_4", "bob_5"]);
+  item.item_list.focus_uri = "bob_1";
+  assert.deepEqual(replyIds(item), ["bob_1", "bob_2"]);
+  assert.equal(nodes(item.render(), "button.replies-toggle")[0].text, "1");
+});
+
+test("a nested reply preserves a hyphenated post author and cannot be submitted twice", () => {
+  const f = fixture();
+  const item = post(f);
+  item.setRow({ ...item.row, key: "epix1hub-bob-jr.epix_1", directory: "data/users/bob-jr.epix" });
+  replyChain(item, 4);
+  const state = item.getCommentState("bob_3");
+  state.open = state.collapsed = true;
+  state.field.attrs.value = "Keep the target";
+  let write;
+  let follows = 0;
+  item.follow = () => { follows++; };
+  f.context.Page.user.getDirectory = () => "alice.epix";
+  f.context.Page.user.comment = (site, postUri, body, cb, parent) => {
+    assert.equal(write, undefined, "only one write");
+    assert.deepEqual([site, postUri, body, parent], ["epix1hub", "bob-jr.epix_1", "Keep the target", "bob_3"]);
+    write = cb;
+  };
+  f.mount(item.render);
+  item.handleReplySubmit("bob_3");
+  f.render();
+  item.handleReplySubmit("bob_3");
+  write("ok", { comment_id: 5, body: "Keep the target", date_added: 5 });
+  f.render();
+  assert.equal(follows, 1);
+  assert.equal(state.open, false);
+  assert.equal(state.collapsed, false);
+  assert.equal(item.pending_comments["alice.epix_5"].reply_to, "bob_3");
+  assert.equal(nodes(item.render(), "div.comment.pending").length, 1);
+  f.assertResponsive();
+});
+
+test("editing an xID reply uses the post's hub and preserves its parent", () => {
+  const f = fixture();
+  for (const name of ["utils/Editable", "User"]) {
+    vm.runInContext(fs.readFileSync(path.join(__dirname, "../js", name + ".js"), "utf8"), f.context);
+  }
+  f.context.Editable = f.context.window.Editable;
+  const user = f.context.Page.user = new f.context.window.User({ auth_address: "alice", hub: "epix1other" });
+  f.context.Page.site_info = { auth_address: "alice", xid_directory: "alice.epix" };
+  const item = post(f);
+  replyChain(item, 2);
+  item.row.comments[1].directory = "data/users/alice.epix";
+  item.render();
+  const editable = item.editable_comments["alice.epix_2"];
+  assert.ok(editable);
+  user.getComments = (site, cb) => {
+    assert.equal(site, "epix1hub");
+    cb({ post: [{ ...item.row.comments[1], nonce: "original", post_uri: "bob_1", clock: 1 }] });
+  };
+  f.context.Page.cmd = (command, params, cb) => {
+    assert.equal(command, "recordSign");
+    cb(params[0]);
+  };
+  user.saveComment = (record, site, cb) => {
+    assert.deepEqual([site, record.reply_to, record.post_uri, record.body], ["epix1hub", "bob_1", "bob_1", "Edited"]);
+    cb("ok");
+  };
+  let saved;
+  editable.handleSave("Edited", ok => { saved = ok; });
+  assert.equal(saved, true);
+});
+
+test("an empty keyboard shortcut or a failed reply never publishes or follows the post", () => {
+  const f = fixture();
+  vm.runInContext(fs.readFileSync(path.join(__dirname, "../js/User.js"), "utf8"), f.context);
+  const user = f.context.Page.user = new f.context.window.User({ auth_address: "alice", hub: "epix1hub" });
+  user.randNonce = () => "nonce";
+  f.context.Text.fileEncode = JSON.stringify;
+  const calls = [];
+  f.context.Page.cmd = (name, args, cb) => {
+    calls.push(name);
+    if (name === "recordSign") cb(args[0]);
+    if (name === "fileWrite") cb({ error: "Write failed" });
+  };
+  const item = post(f);
+  replyChain(item, 2);
+  const state = item.getCommentState("bob_2");
+  state.open = true;
+  f.mount(item.render);
+  const shortcut = { which: 13, ctrlKey: true };
+  state.field.handleKeydown(shortcut);
+  assert.deepEqual(calls, []);
+  state.field.attrs.value = "Try again later";
+  state.field.handleKeydown(shortcut);
+  assert.deepEqual(calls, ["recordSign", "fileWrite", "wrapperNotification"]);
+  assert.equal(state.open, true);
+  assert.equal(state.field.loading, false);
+  assert.equal(state.field.attrs.value, "Try again later");
+  f.assertResponsive();
+});
+
+test("malformed media cannot break feed loading or hide the post and replies", () => {
+  const f = fixture();
+  vm.runInContext(fs.readFileSync(path.join(__dirname, "../js/utils/ItemList.js"), "utf8"), f.context);
+  f.context.PostMeta = class {
+    constructor(post, meta) { this.meta = meta; }
+    render() { return f.context.h("div.media", "Video"); }
+  };
+  const list = new f.context.window.ItemList(f.context.Post, "key");
+  const base = post(f).row;
+  const inputs = ["{", "null", "[]", '{"img":{}}', '{"img":"invalid,10,aaa,b"}',
+    '{"img":false,"magnet":"magnet:?xt=test"}', '{"img":"160,90,fff,0"}'];
+  list.sync(inputs.map((meta, index) => ({ ...base, key: "bob_" + index, meta, comments: [comment(1)] })));
+  assert.equal(list.items.length, inputs.length);
+  for (const item of list.items.slice(0, 5)) {
+    assert.equal(item.meta, null);
+    item.renderHeader = () => null;
+    const view = item.render();
+    assert.equal(nodes(view, "div.body")[0].properties.innerHTML, base.body);
+    assert.deepEqual(replyIds(item), ["bob_1"]);
+  }
+  assert.equal(list.items[5].meta.meta.magnet, "magnet:?xt=test");
+  assert.equal(list.items[6].meta.meta.img, "160,90,fff,0");
+});

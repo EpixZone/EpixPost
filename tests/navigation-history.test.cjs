@@ -166,3 +166,86 @@ test("opening a comment preserves its position after the thread has rendered", (
   f.travel(-1);
   assert.equal(f.context.pageYOffset, 1500);
 });
+
+test("Forward refocuses a reply until that entry has its own saved position", () => {
+  const f = fixture();
+  const id = "alice.epix_12";
+  let focused = 0;
+  f.page.content_thread.focus_uri = id;
+  f.context.document.getElementById = () => ({
+    focus() { focused++; },
+    scrollIntoView() { f.context.pageYOffset = 580; }
+  });
+  f.page.navigate("?Post/hub/alice.epix/1/" + id);
+  assert.equal(f.context.pageYOffset, 580);
+  assert.equal(f.page.history_state.epixPostDepth, 1);
+  f.travel(-1);
+  assert.equal(f.context.pageYOffset, 0);
+  f.travel(1);
+  assert.equal(f.context.pageYOffset, 580);
+  assert.equal(focused, 2);
+  f.context.pageYOffset = 900;
+  f.page.setUrl("?Hubs");
+  f.travel(-1);
+  assert.equal(f.context.pageYOffset, 900, "a saved scroll offset wins over the reply anchor");
+  assert.equal(focused, 2);
+});
+
+test("a deep reply link waits for the hub to arrive and never steals focus after leaving", () => {
+  const f = fixture();
+  const id = "alex.epix_20";
+  let target, scrolls = 0;
+  f.page.content_thread.focus_uri = id;
+  f.context.document.getElementById = () => target;
+  f.pop("http://post.epix/?Post/hub/alice.epix/1/" + id, null);
+  assert.equal(f.page.reply_anchor.id, id);
+  target = {scrollIntoView() { scrolls++; }};
+  f.page.positionReply();
+  f.page.positionReply();
+  assert.equal(scrolls, 1, "background renders do not keep jumping to a reply");
+  target = null;
+  f.pop("http://post.epix/?Post/hub/alice.epix/1/" + id, null);
+  f.page.navigate("?Users");
+  target = {scrollIntoView() { scrolls++; }};
+  f.page.positionReply();
+  assert.equal(scrolls, 1);
+});
+
+test("navigation during boot mounts the final view once, including repeated aliases", () => {
+  const f = fixture();
+  f.page.on_user_info = new f.context.Deferred();
+  f.page.content = null;
+  const mounted = [];
+  f.page.projector.detach = () => assert.fail("cannot detach an unmounted view");
+  f.page.projector.replace = (_, render) => mounted.push(render);
+  f.page.projector.scheduleRender = () => {};
+  f.page.route("Users");
+  f.page.route("");
+  f.page.route("Home");
+  f.page.on_user_info.resolve();
+  assert.deepEqual(mounted, [f.page.content_feed.render]);
+});
+
+test("a late profile lookup cannot replace the reader's next page", () => {
+  const f = fixture();
+  let complete;
+  f.page.content_profile.findUser = (name, callback) => { complete = callback; };
+  f.page.navigate("?ProfileName/alice");
+  f.page.navigate("?Hubs");
+  complete({getLink: () => "?Profile/hub/alice.epix"});
+  assert.equal(f.rendered, "hubs");
+  assert.equal(f.page.history_state.url, "Hubs");
+});
+
+test("modified clicks remain native and partial links cannot select an undefined user or hub", () => {
+  const f = fixture();
+  for (const modifier of [{ctrlKey: true}, {metaKey: true}, {shiftKey: true}, {altKey: true}, {which: 2}]) {
+    assert.equal(f.page.handleLinkClick({...modifier, currentTarget: {search: "?Users"}}), true);
+  }
+  assert.equal(f.calls.length, 0);
+  for (const url of ["?Post/hub", "?Post//alice.epix/1", "?Profile", "?ProfileName", "?%E0%A4%A"]) {
+    f.page.navigate(url);
+    assert.equal(f.rendered, "feed", url);
+  }
+  assert.equal(f.context.Text.sqlIn(["Alex's", 123]), "('Alex''s','123')");
+});

@@ -154,15 +154,21 @@
 
     queryParse(query) {
       var params = {};
+      // A partially copied escape sequence must not prevent app startup.
+      const decode = value => {
+        try { return decodeURIComponent(value); }
+        catch (error) { return value; }
+      };
       var parts = query.split('&');
       for (var j = 0; j < parts.length; j++) {
         var part = parts[j];
         var ref = part.split("=");
         var key = ref[0], val = ref[1];
         if (val) {
-          params[decodeURIComponent(key)] = decodeURIComponent(val);
+          key = decode(key);
+          if (key !== "urls" && key !== "url") params[key] = decode(val);
         } else {
-          params["url"] = decodeURIComponent(key);
+          params["url"] = decode(key);
           params["urls"] = params["url"].split("/");
         }
       }
@@ -174,7 +180,7 @@
       if (params.url) back.push(params.url);
       for (var key in params) {
         var val = params[key];
-        if (!val || key === "url") continue;
+        if (!val || key === "url" || key === "urls") continue;
         back.push(encodeURIComponent(key) + "=" + encodeURIComponent(val));
       }
       return back.join("&");
@@ -193,7 +199,7 @@
     }
 
     sqlIn(values) {
-      return "(" + values.map(function(v) { return "'" + v + "'"; }).join(',') + ")";
+      return "(" + values.map(function(v) { return "'" + String(v).replace(/'/g, "''") + "'"; }).join(',') + ")";
     }
 
     formatSize(size) {

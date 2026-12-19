@@ -821,3 +821,23 @@ test("a source unjoined while a load waits for a proof retry is not queried or v
   assert.equal(state.community.getSummary(TARGET).review_count, 0);
   assertNoSignedMutation(state);
 });
+
+test("the unavailable filter counts only each reviewer's latest verified, unwithdrawn report", () => {
+  const {community,answer} = fixture();
+  const old = NOW - 53*86400;
+  const first = row("alice", {availability:"unavailable",date_added:old});
+  const second = row("bob", {availability:"unavailable",date_added:old+1});
+  const forged = {...row("carol",{availability:"available",date_added:old}), availability:"unavailable"};
+  const check = (updates, count) => {
+    community.load();
+    answer("dbQuery",[first,second,forged,...updates]);
+    const summary=community.getSummary(TARGET);
+    assert.equal(summary.stale_unavailable_count,count);
+    assert.equal(summary.availability_counts.unavailable,0);
+  };
+  check([],2);
+  const updated = row("alice", {availability:"available",date_added:old+2});
+  check([updated],1);
+  check([updated,row("bob",{deleted:1})],0);
+  assert.equal(community.getSummary(TARGET).stale_availability_count,1);
+});

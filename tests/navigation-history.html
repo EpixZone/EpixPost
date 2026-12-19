@@ -97,6 +97,9 @@
     }, null, 2);
   }
   Object.assign(page, {
+    // Object.create skipped EpixFrame's constructor. Its dispatcher emits
+    // an event after routing each real browser history message.
+    _listeners: {},
     history_state: history.state || {}, params: {}, shell: {},
     on_loaded: new Deferred(), on_user_info: new Deferred(),
     log() {},

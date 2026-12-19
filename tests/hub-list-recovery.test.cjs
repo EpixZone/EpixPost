@@ -74,7 +74,14 @@ function page() {
   const context = vm.createContext(base);
   require("./helpers/removal-fixture.cjs")(context);
   vm.runInContext(source, context);
-  const Page = base.window.Page;
+  const Page = base.Page = base.window.Page;
+  base.LogMixin = {log() {}};
+  for (const file of ["utils/HubCommunity.js", "HubCommunityView.js", "ContentHubs.js"]) {
+    vm.runInContext(fs.readFileSync(path.join(__dirname, "../js", file), "utf8"), context);
+    Object.assign(base, base.window);
+  }
+  Page.checkUser = () => {};
+  const hubs = () => Page.content_hubs = new base.ContentHubs();
   Page.params = { urls: [""] };
   Page.local_storage = { settings: {} };
   Page.on_local_storage = new Deferred();
@@ -97,7 +104,7 @@ function page() {
     vm.runInContext(fs.readFileSync(path.join(__dirname, "../js/ContentThread.js"), "utf8"), context);
     return new base.window.ContentThread();
   };
-  return { Page, calls, timers, errors, answer, siteInfo, thread, advance: (ms) => { now += ms; } };
+  return { Page, calls, timers, errors, answer, siteInfo, thread, hubs, policy: base.RemovalPolicy, advance: (ms) => { now += ms; } };
 }
 
 test("a hub list the node could not answer yet is retried, not stored", () => {
@@ -135,28 +142,118 @@ test("the backoff grows and caps while the node keeps refusing", () => {
   assert.deepEqual(delays, [2000, 4000, 8000, 15000, 15000, 15000]);
 });
 
-test("refreshes never automatically download default hubs", () => {
-  const { Page, calls, answer, siteInfo, advance } = page();
-  const adds = () => calls.filter((c) => c.cmd === "mergerSiteAdd").length;
-  for (let i = 0; i < 4; i++) {
+test("fresh startup downloads only the first featured hub once, including across refreshes and failure", () => {
+  const {Page, calls, answer, siteInfo, advance, hubs} = page();
+  hubs();
+  const adds = () => calls.filter(c => c.cmd === "mergerSiteAdd").map(c => c.params);
+  function refresh() {
     Page.updateSiteInfo();
+    const info = siteInfo();
+    info.content.settings.default_hubs.epix1otherhub = {};
     answer("mergerSiteList", {});
-    answer("siteInfo", siteInfo());
+    answer("siteInfo", info);
   }
-  assert.equal(adds(), 0, "default hubs must be reviewed before downloading");
-  Page.needSite(HUB, () => {});
+  refresh();
+  refresh();
+  assert.deepEqual(adds(), [], "wait for reports");
+  assert.equal(calls.filter(c => c.cmd === "dbQuery").length, 1);
+  answer("dbQuery", []);
+  refresh();
+  assert.deepEqual(adds(), [HUB]);
   answer("mergerSiteAdd", "ok");
-  assert.equal(adds(), 1, "an explicit request can download a default hub");
-  Page.noteHubProgress({ address: HUB, event: ["site_done", HUB] });
+  Page.noteHubProgress({address: HUB, event: ["site_done", HUB]});
   answer("mergerSiteList", {});
   answer("mergerSiteList", {});
   answer("siteInfo", siteInfo());
   assert.equal(Page.getHubDownload(HUB).state, "unavailable");
   advance(30001);
+  refresh();
+  assert.deepEqual(adds(), [HUB], "refresh does not retry an unavailable hub");
+  Page.content_hubs.downloadHub(HUB);
+  assert.deepEqual(adds(), [HUB, HUB], "manual retry remains available");
+});
+
+test("a permission dismissal does not poll, and a later grant starts the download", () => {
+  const {Page, calls, timers, answer, siteInfo, hubs} = page();
+  hubs();
+  const info = siteInfo();
+  info.settings.permissions = [];
+  Page.updateSiteInfo();
+  const count = timers.length;
+  answer("mergerSiteList", {error: "Not a merger xite"});
+  answer("siteInfo", info);
+  assert.deepEqual(Array.from(calls.find(c => c.cmd === "wrapperPermissionAdd").params), ["Merger:EpixPost"]);
+  answer("wrapperPermissionAdd", {error: "cancelled"});
+  answer("siteInfo", info);
+  answer("mergerSiteList", {error: "Not a merger xite"});
+  assert.equal(timers.length, count);
+  assert.equal(calls.some(c => c.cmd === "mergerSiteAdd"), false);
+  Page.setSiteInfo(siteInfo());
+  answer("siteInfo", siteInfo());
+  answer("mergerSiteList", {});
+  answer("dbQuery", []);
+  assert.equal(calls.filter(c => c.cmd === "mergerSiteAdd").length, 1);
+});
+
+test("storage, policy and reports gate startup even when the list arrives first", async () => {
+  const {Page, calls, answer, siteInfo, hubs, policy} = page();
+  hubs();
+  Page.local_storage = null;
+  policy.decisions.set(HUB, {status: "verification_unavailable"});
   Page.updateSiteInfo();
   answer("mergerSiteList", {});
   answer("siteInfo", siteInfo());
-  assert.equal(adds(), 1, "refresh does not retry an unavailable hub");
+  await Promise.resolve();
+  assert.equal(calls.some(c => c.cmd === "dbQuery"), false);
+  Page.local_storage = {settings: {}};
+  Page.maybeDownloadFirstHub();
+  assert.equal(calls.some(c => c.cmd === "dbQuery"), false);
+  policy.decisions.clear();
+  Page.configureRemovalPolicy(Page.site_info);
+  await new Promise(resolve => setImmediate(resolve));
+  answer("dbQuery", {error: "busy"});
+  assert.equal(calls.some(c => c.cmd === "mergerSiteAdd"), false);
+  Page.content_hubs.community.handleReload();
+  answer("dbQuery", []);
+  assert.equal(calls.filter(c => c.cmd === "mergerSiteAdd").length, 1);
+});
+
+test("an existing choice, removal, policy block or report prevents automatic downloads", () => {
+  for (const choice of ["hidden", "removed", "chosen", "seeded", "blocked", "filtered", "manual", "storage error"]) {
+    const {Page, calls, answer, siteInfo, hubs, policy} = page();
+    const view = hubs().community;
+    if (choice === "storage error") Page.local_storage.error = "Storage unavailable";
+    if (choice === "hidden") Page.local_storage.settings.hidden_hubs = {[HUB]: true};
+    if (choice === "removed") Page.local_storage.settings.removed_hubs = {[HUB]: true};
+    if (choice === "chosen") Page.local_storage.settings.hub = "epix1otherhub";
+    if (choice === "blocked") policy.decisions.set(HUB, {status: "removed"});
+    if (choice === "filtered") view.reasons = () => ["Spam"];
+    const info = siteInfo();
+    info.content.settings.default_hubs.epix1otherhub = {};
+    Page.updateSiteInfo();
+    answer("siteInfo", info);
+    answer("mergerSiteList", choice === "seeded" ? {epix1otherhub: {}} : {});
+    if (choice === "manual") Page.local_storage.settings.hub = "epix1otherhub";
+    if (calls.some(c => c.cmd === "dbQuery")) answer("dbQuery", []);
+    assert.equal(calls.some(c => c.cmd === "mergerSiteAdd"), false, choice);
+  }
+});
+
+test("a stale empty list cannot remove a newer seeded hub or trigger an add", () => {
+  const {Page, calls, answer, siteInfo, hubs} = page();
+  hubs();
+  let updates = 0;
+  Page.content = {update() { updates++; }};
+  Page.updateSiteInfo();
+  Page.updateSiteInfo();
+  answer("siteInfo", siteInfo());
+  answer("siteInfo", siteInfo());
+  const lists = calls.filter(c => c.cmd === "mergerSiteList");
+  lists[1].cb({[HUB]: {content: {merged_type: "EpixPost"}}});
+  lists[0].cb({});
+  assert.ok(Page.merged_sites[HUB]);
+  assert.equal(updates, 1);
+  assert.equal(calls.some(c => c.cmd === "mergerSiteAdd"), false);
 });
 
 test("a reopened websocket refreshes the site info instead of doing nothing", () => {
@@ -360,11 +457,17 @@ test("fire-and-forget explicit downloads consume command errors", () => {
 });
 
 
-test("repeated downloads from a null-hub thread do not send invalid adds", () => {
-  const { calls, thread } = page();
+test("a null-hub thread renders an invalid address without a download action", () => {
+  const { calls, thread, hubs } = page();
   const content = thread();
+  const owner = hubs();
+  owner.community.loaded = true;
   content.hub = "null";
-  for (let i = 0; i < 13; i++) content.handleDownloadClick();
+  const linked = owner.renderLinkedDownload.bind(owner);
+  const addresses = [];
+  owner.renderLinkedDownload = address => { addresses.push(address); return linked(address); };
+  content.renderNotSeeded();
+  assert.deepEqual(addresses, ["null"]);
   assert.equal(calls.filter((call) => call.cmd === "mergerSiteAdd").length, 0);
 });
 
@@ -406,4 +509,36 @@ test("a completed hub refreshes the feed while another hub keeps its banner", ()
   assert.equal(Page.hub_sync.address, other);
   assert.equal(Page.hub_sync_timer, bannerTimer);
   assert.equal(Page.hubSyncActive(), true);
+});
+
+test("late featured hub metadata starts setup even when the verified policy did not change", async () => {
+  const {Page, calls, answer, siteInfo, hubs, policy} = page();
+  hubs();
+  const verified = Promise.resolve();
+  policy.configure = () => verified;
+  const early = siteInfo();
+  early.content.settings.default_hubs = {};
+  Page.updateSiteInfo();
+  answer("siteInfo", early);
+  answer("mergerSiteList", {});
+  await verified;
+  assert.equal(calls.some(c => c.cmd === "mergerSiteAdd"), false);
+  Page.setSiteInfo(siteInfo());
+  answer("dbQuery", []);
+  assert.equal(calls.filter(c => c.cmd === "mergerSiteAdd").length, 1);
+});
+
+test("a burst of new hub files only requests one list while the refresh is pending", () => {
+  const {Page, calls, answer, siteInfo} = page();
+  Page.site_info = siteInfo();
+  Page.address = Page.site_info.address;
+  Page.merged_sites_loaded = true;
+  let updates = 0;
+  Page.content = {update() { updates++; }};
+  for (let i = 0; i < 500; i++) Page.setSiteInfo(hubEvent("file_done"));
+  assert.equal(calls.filter(call => call.cmd === "mergerSiteList").length, 1);
+  answer("mergerSiteList", {[HUB]: {address: HUB}});
+  answer("siteInfo", siteInfo());
+  assert.ok(Page.merged_sites[HUB]);
+  assert.equal(updates, 1);
 });

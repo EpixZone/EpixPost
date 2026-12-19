@@ -4,6 +4,8 @@
     constructor(owner) {
       this.owner = owner;
       this.loaded = false;
+      this.verified_sources = null;
+      this.loading = false;
       this.error = null;
       this.show_filtered = false;
       this.dialog = null;
@@ -17,22 +19,35 @@
 
     preferences() {
       var settings = Page.local_storage && Page.local_storage.settings;
-      return Object.assign({adult: true, unavailable: true}, settings && settings.hub_filters);
+      return Object.assign({
+        adult: true, unavailable: true, spam: true, scam: true, malware: true, abuse: true
+      }, settings && settings.hub_filters);
     }
 
     hidden() {
-      return (Page.local_storage && Page.local_storage.settings.hidden_hubs) || {};
+      var settings = Page.local_storage && Page.local_storage.settings;
+      return (settings && settings.hidden_hubs) || {};
+    }
+
+    reportSources() {
+      return Object.keys(Page.merged_sites || {}).sort().join(",");
     }
 
     load(cb) {
       var generation = ++this.load_generation;
+      const sources = this.reportSources();
       this.loaded = false;
+      this.loading = true;
       this.error = null;
       HubCommunity.load((result) => {
         if (generation !== this.load_generation) return;
+        this.loading = false;
         this.error = result !== "ok" ? _("Community reports could not be loaded. Try again before downloading a new hub.") : null;
         this.loaded = !this.error;
+        if (this.loaded) this.verified_sources = sources;
         Page.projector.scheduleRender();
+        // A Hubs page refresh can supersede the first report request.
+        if (this.loaded && Page.maybeDownloadFirstHub) Page.maybeDownloadFirstHub();
         if (cb) cb(result);
       });
     }
@@ -47,9 +62,11 @@
       var summary = HubCommunity.getSummary(address);
       var reasons = [];
       if (this.hidden()[address]) reasons.push(_("Hidden by you"));
-      if (prefs.adult && summary.rating === "a") reasons.push(_("Adult content reported"));
-      if (prefs.mature && summary.rating === "m") reasons.push(_("Mature content reported"));
-      if (prefs.unavailable && summary.availability_counts.unavailable > 0) reasons.push(_("Recently reported unavailable"));
+      if (prefs.adult && summary.rating_counts.a > 0) reasons.push(_("Adult content reported"));
+      if (prefs.mature && summary.rating_counts.m > 0) reasons.push(_("Mature content reported"));
+      if (prefs.unavailable && (summary.availability_counts.unavailable || summary.stale_unavailable_count)) {
+        reasons.push(_("Reported unavailable"));
+      }
       Object.keys(HubCommunity.TOPICS).forEach((topic) => {
         if (prefs[topic] && summary.topic_counts[topic] > 0) reasons.push(_(HubCommunity.TOPICS[topic]));
       });
@@ -60,7 +77,8 @@
     }
 
     canDownload(address) {
-      return PostRemoval.allowed(address) && (this.allowing === address || (this.loaded && !this.error && !this.reasons(address).length));
+      return PostRemoval.allowed(address) && this.loaded && !this.error &&
+        (this.allowing === address || !this.reasons(address).length);
     }
 
     handleFilter(e) {
@@ -68,6 +86,7 @@
       var settings = Page.local_storage.settings;
       settings.hub_filters = this.preferences();
       settings.hub_filters[e.currentTarget.getAttribute("data-filter")] = e.currentTarget.checked;
+      this.show_filtered = false;
       Page.saveLocalStorage();
       Page.projector.scheduleRender();
     }
@@ -83,7 +102,10 @@
       var settings = Page.local_storage.settings;
       var hidden = settings.hidden_hubs || (settings.hidden_hubs = {});
       if (hidden[address]) delete hidden[address];
-      else hidden[address] = true;
+      else {
+        hidden[address] = true;
+        this.show_filtered = false;
+      }
       Page.saveLocalStorage();
       Page.projector.scheduleRender();
       return false;
@@ -178,17 +200,19 @@
     renderFilters() {
       var prefs = this.preferences();
       var filters = Object.assign({adult: "Adult", mature: "Mature", unavailable: "Reported unavailable"}, HubCommunity.TOPICS, HubCommunity.REASONS);
-      return h("section.hub-community-filters", {key: "community-filters", "aria-label": _("Hub discovery filters")}, [
-        h("h2", _("Choose what you download")),
-        h("p", {key: "filter-intro"}, _("Hide hubs with these community labels. Browsing their reports does not download those hubs.")),
-        h("div.hub-filter-options", Object.keys(filters).map((key) => h("label.hub-filter", {key: key}, [
-          h("input", {type: "checkbox", checked: !!prefs[key], "data-filter": key, onchange: this.handleFilter}),
-          h("span", _(filters[key]))
-        ]))),
-        h("p.hub-community-note", _("Reports come from hubs you already seed. They are community observations, not guarantees of safety or availability. Unrated hubs may contain any content.")),
+      return h("section.hub-community-filters", {key: "community-filters", "aria-label": _("Hub Filters")}, [
+        h("details", [
+          h("summary", _("Hub Filters")),
+          h("p", _("Hide matching hubs from discovery. “Reported unavailable” includes older reports until the reviewer updates or withdraws them.")),
+          h("div.hub-filter-options", Object.keys(filters).map((key) => h("label.hub-filter", {key: key}, [
+            h("input", {type: "checkbox", checked: !!prefs[key], "data-filter": key, onchange: this.handleFilter}),
+            h("span", _(filters[key]))
+          ]))),
+          h("p.hub-community-note", _("Reports come from hubs you already seed. They are community observations, not guarantees of safety or availability. Unrated hubs may contain any content."))
+        ]),
         HubCommunity.warning ? h("p.hub-community-error", {key: "provenance-warning", role: "status"}, HubCommunity.warning) : void 0,
         this.error ? h("p.hub-community-error", {key: "load-error", role: "alert"}, [this.error, " ", h("button.button.button-small", {type: "button", onclick: this.handleReload}, _("Retry reports"))]) : void 0,
-        !this.loaded && !this.error ? h("p", {key: "loading", role: "status"}, _("Loading community reports...")) : void 0
+        this.loading ? h("p", {key: "loading", role: "status"}, _("Loading community reports...")) : void 0
       ]);
     }
 
@@ -198,6 +222,7 @@
       var chips = [];
       chips.push(h("span.hub-badge", {key: "rating", classes: {"badge-warning": s.rating === "a" || s.rating === "m", "badge-unrated": !s.rating}}, s.rating ? _("Reported rating:") + " " + _(HubCommunity.RATINGS[s.rating]) : _("Unrated")));
       if (s.availability_counts.unavailable) chips.push(h("span.hub-badge.badge-warning", {key: "unavailable"}, _("Reported unavailable") + " · " + s.availability_counts.unavailable));
+      if (s.stale_unavailable_count) chips.push(h("span.hub-badge.badge-warning", {key: "older-unavailable"}, _("Reported unavailable (older than 30 days)") + " · " + s.stale_unavailable_count));
       if (s.availability_counts.available) chips.push(h("span.hub-badge", {key: "available"}, _("Reported available") + " · " + s.availability_counts.available));
       s.topics.forEach((topic) => chips.push(h("span.hub-badge", {key: "topic-" + topic}, _(HubCommunity.TOPICS[topic]) + " · " + s.topic_counts[topic])));
       Object.keys(s.reason_counts).forEach((reason) => {
@@ -206,16 +231,16 @@
       var reasons = this.reasons(address);
       var seeded = Page.merged_sites && Page.merged_sites[address];
       var download = Page.getHubDownload(address);
-      var needsDownload = !seeded || !Page.isHubReady(seeded) || download.state === "unavailable" || download.state === "error";
+      var ready = seeded && Page.canJoinHub(address, seeded);
+      var downloading = download.state === "requesting" || download.state === "downloading";
       return h("div.hub-community", {key: "community-" + address}, [
         h("div.hub-badges", chips),
         s.availability === "mixed" ? h("p.hub-community-note", {key: "mixed"}, _("Availability reports disagree. A report does not prove that every peer is offline.")) : void 0,
-        s.stale_availability_count ? h("p.hub-community-note", {key: "stale"}, _("Older availability reports are shown in the evidence but no longer affect filters.")) : void 0,
-        reasons.length ? h("p.hub-community-note", {key: "filtered"}, _("Filtered:") + " " + reasons.join(", ") + (seeded ? ". " + _("Already downloaded. Use Stop seeding or Leave hub to manage it.") : "")) : void 0,
+        reasons.length ? h("p.hub-community-note", {key: "filtered"}, _("Filtered:") + " " + reasons.join(", ") + (ready ? ". " + _("Already downloaded. Use Stop seeding or Leave hub to manage it.") : "")) : void 0,
         h("div.hub-community-actions", [
           h("button.button.button-small", {key: "review", type: "button", address: address, onclick: this.handleReview}, _("Reports & rating") + " (" + s.review_count + ")"),
           h("button.button.button-small", {key: "hide", type: "button", address: address, onclick: this.handleHide}, this.hidden()[address] ? _("Unhide hub") : _("Hide hub")),
-          needsDownload && reasons.length && this.loaded ? h("button.button.button-small", {key: "override", type: "button", address: address, onclick: this.handleOverride}, _("Download anyway")) : void 0
+          !ready && !downloading && reasons.length && this.loaded ? h("button.button.button-small", {key: "override", type: "button", address: address, onclick: this.handleOverride}, _("Download anyway")) : void 0
         ])
       ]);
     }
@@ -223,7 +248,7 @@
     renderFiltered(count) {
       if (!count) return void 0;
       return h("div.hub-filtered-count", {key: "filtered-count"}, [
-        h("span", count + " " + _("hubs match your filters.")), " ",
+        h("span", count === 1 ? _("1 hub matches your filters.") : count + " " + _("hubs match your filters.")), " ",
         h("button.button.button-small", {type: "button", onclick: this.handleShowFiltered}, this.show_filtered ? _("Hide filtered hubs") : _("Show filtered hubs"))
       ]);
     }
@@ -251,7 +276,7 @@
         h("section.composer-modal.hub-review-modal", {role: "dialog", "aria-modal": "true", "aria-labelledby": "hub-review-title"}, [
           h("div.composer-head", [h("h2#hub-review-title", _("Hub reports & rating")), h("button.button.button-small", {type: "button", onclick: this.handleClose}, _("Close"))]),
           h("p.hub-review-address", d.address),
-          h("p.hub-community-note", {key: "review-explanation"}, _("Reviews are public under your xID and saved on a hub you already joined. Reporting a hub does not download it. Availability reports affect filters for 30 days.")),
+          h("p.hub-community-note", {key: "review-explanation"}, _("Reviews are public under your xID and saved on a hub you already joined. Reporting a hub does not download it. Reports older than 30 days are marked. The unavailable filter still includes them.")),
           h("div.hub-evidence", s.evidence.length ? s.evidence.slice(0, 50).map((row) => h("article.hub-evidence-row", {key: row.identity}, [
             h("strong", row.identity),
             h("span.hub-community-note", " · " + Time.since(row.date_added)),
