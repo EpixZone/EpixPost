@@ -1321,15 +1321,14 @@ a.settings-row.settings-nav:hover .settings-row-chevron { color: var(--epix-acce
 
 /* ---- image zoom overlay ---- */
 
+body.loaded.image-open { overflow: hidden }
 #Overlay {
-	position: absolute; top: 0; left: 0; right: 0; z-index: 2000; background-color: rgba(2, 2, 2, 0);
-	pointer-events: none; transition: background-color 0.4s; overflow: hidden
+	position: fixed; inset: 0; z-index: 2000; display: none;
+	background-color: rgba(2, 2, 2, 0.8); cursor: zoom-out;
+	align-items: center; justify-content: center; touch-action: pinch-zoom
 }
-#Overlay.visible { background-color: rgba(2, 2, 2, 0.8); pointer-events: all; cursor: zoom-out }
-#Overlay .img {
-	position: absolute; background-size: cover; background-position: center; border-radius: var(--epix-radius-sm);
-	transition: all 0.4s cubic-bezier(0.77, 0, 0.175, 1); transform-origin: top left
-}
+#Overlay.visible { display: flex }
+#Overlay img { max-width: 100%; max-height: 100%; object-fit: contain }
 
 
 /* ---- editable ---- */
