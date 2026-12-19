@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Feed avatar navigation check</title>
+<link rel="stylesheet" href="../css/all.css">
+<style>
+  main { padding: 1em }
+  iframe { width: 100%; height: 320px; border: 0 }
+  #Content.center { display: block; padding: 0; width: 100% }
+</style>
+<body class="loaded">
+<main>
+  <h1>Feed avatar navigation</h1>
+  <p id="status" role="status">Running…</p>
+  <p id="requests">Waiting for the first avatar…</p>
+</main>
+<script src="helpers/removal-browser-fixture.js"></script>
+<script src="../js/utils/PostRemoval.js"></script>
+<script src="../js/lib/maquette.js"></script>
+<script src="../js/lib/epix-avatar.js"></script>
+<script src="../js/utils/LogMixin.js"></script>
+<script src="../js/utils/Translate.js"></script>
+<script src="../js/User.js"></script>
+<script src="../js/ContentFeed.js"></script>
+<script>
+// A local wrapper replies over the same MessageChannel as a node.
+// Serve this file over HTTP to give the frame a valid wrapper origin.
+function renderFeed() {
+  document.querySelector("main").remove();
+  window.h = maquette.h;
+  window.Page = {
+    projector: maquette.createProjector(),
+    user: { likes: { "alice.epix_1": true }, followed_users: {} },
+    xid_profiles: { "alice.epix": { avatar: "https://images.invalid/alice.png" } },
+    cmd(name, params, callback) {
+      if (name === "wrapperAvatarThumbnailVersion") callback({ version: 1, origin: location.origin });
+    }
+  };
+  // Keep the actual tab selection, avatar rendering and DOM lifecycle.
+  // A fresh keyed card models PostList clearing its rows on a scope change.
+  const empty = { render() {}, update() {}, users: [] };
+  const feed = Object.assign(Object.create(ContentFeed.prototype), {
+    type: "everyone", type_chosen: true, hub_sites: {}, hub_menu: empty,
+    onboarding: empty, post_create: empty, activity_list: empty,
+    new_user_list: empty, suggested_user_list: empty,
+    post_list: {
+      render() {
+        const user = new User({ hub: "fixture", auth_address: "alice.epix" });
+        return h("div.post", { key: feed.type },
+          h("div.user", [user.renderAvatar({}, 48), h("span", user.getDisplayName())]));
+      }
+    }
+  });
+  feed.handleListTypeClick = feed.handleListTypeClick.bind(feed);
+  Page.projector.append(document.body, () => feed.render());
+}
+
+async function run() {
+  let requests = 0;
+  const canvas = document.createElement("canvas");
+  canvas.width = canvas.height = 48;
+  const context = canvas.getContext("2d");
+  context.fillStyle = "#3f5988";
+  context.fillRect(0, 0, 48, 48);
+  context.font = "bold 28px sans-serif";
+  context.fillStyle = "white";
+  context.fillText("A", 14, 34);
+  const thumbnail = canvas.toDataURL();
+  const frame = document.createElement("iframe");
+  frame.title = "Local feed";
+  addEventListener("message", event => {
+    if (event.source !== frame.contentWindow || event.origin !== location.origin ||
+        event.data?.cmd !== "wrapperGetAvatarThumbnail") return;
+    const port = event.ports[0];
+    document.getElementById("requests").textContent = "Thumbnail requests: " + (++requests);
+    setTimeout(() => { port.postMessage({ thumbnail }); port.close(); }, 250);
+  });
+  frame.src = location.pathname + "?feed";
+  document.querySelector("main").append(frame);
+  async function waitFor(test) {
+    const end = performance.now() + 4000;
+    while (!test()) {
+      if (performance.now() > end) throw new Error("Avatar did not load");
+      await new Promise(resolve => setTimeout(resolve, 30));
+    }
+  }
+  const avatar = () => frame.contentDocument.querySelector(".avatar");
+  const painted = () => avatar()?.style.backgroundImage.includes(thumbnail);
+  await waitFor(painted);
+  for (const tab of ["liked", "everyone", "liked", "followed", "everyone"]) {
+    const old = avatar();
+    frame.contentDocument.querySelector('a[type="' + tab + '"]').click();
+    await waitFor(() => old !== avatar() && painted());
+  }
+  if (requests !== 1) throw new Error("Expected one request, received " + requests);
+}
+
+function report(result, detail) {
+  document.documentElement.dataset.testStatus = result;
+  document.getElementById("status").textContent = result.toUpperCase() + " · " + detail;
+}
+if (location.search === "?feed") renderFeed();
+else run().then(() => report("pass", "5 tab switches, one thumbnail request"),
+  error => report("fail", error.message));
+</script>
+</body>
+</html>

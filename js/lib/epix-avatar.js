@@ -3,7 +3,9 @@
 (function (root) {
   "use strict";
   var bindings = new WeakMap();
-  var requests = new WeakMap();
+  var caches = new WeakMap();
+  var MAX_THUMBNAILS = 96;
+  var THUMBNAIL_TTL_MS = 5 * 60 * 1000;
   var capabilities = new WeakMap();
 
   function eligible(source, size) {
@@ -55,14 +57,45 @@
     return check;
   }
 
+  // EpixPost remounts cards on feed and thread changes. Keep a bounded set
+  // of successful thumbnails in this document, scoped to the active identity.
+  // Swapping the maps also isolates replies still in flight at account change.
+  function cacheFor(frame) {
+    var cache = caches.get(frame);
+    if (!cache || cache.generation !== frame.user_identity_generation) {
+      cache = {generation: frame.user_identity_generation, pending: new Map(), ready: new Map()};
+      caches.set(frame, cache);
+    }
+    return cache;
+  }
+
   function get(source, size, frame) {
     frame = frame || root.Page;
     if (root.parent === root || !eligible(source, size) || !frame || typeof frame.cmd !== "function") return Promise.resolve(null);
-    var pending = requests.get(frame);
-    if (!pending) { pending = new Map(); requests.set(frame, pending); }
+    var {pending, ready} = cacheFor(frame);
     var key = JSON.stringify([source, size]);
+    var cached = ready.get(key);
+    if (cached) {
+      ready.delete(key);
+      if (cached.expires > Date.now()) {
+        ready.set(key, cached);
+        return Promise.resolve(cached.thumbnail);
+      }
+    }
     if (pending.has(key)) return pending.get(key);
-    var request = wrapperFor(frame).then(function (origin) {
+    var request = requestThumbnail(frame, source, size).then(function (thumbnail) {
+      if (thumbnail) {
+        if (ready.size >= MAX_THUMBNAILS) ready.delete(ready.keys().next().value);
+        ready.set(key, {thumbnail: thumbnail, expires: Date.now() + THUMBNAIL_TTL_MS});
+      }
+      return thumbnail;
+    }).finally(function () { pending.delete(key); });
+    pending.set(key, request);
+    return request;
+  }
+
+  function requestThumbnail(frame, source, size) {
+    return wrapperFor(frame).then(function (origin) {
       if (!origin || typeof MessageChannel !== "function") return null;
       return new Promise(function (resolve) {
         // WindowProxy survives navigation. A transferred port delivers the
@@ -81,9 +114,7 @@
             wrapper_nonce: frame.wrapper_nonce, params: {url: source, size: size}}, origin, [channel.port2]);
         } catch (_) { channel.port2.close(); finish(null); }
       });
-    }).finally(function () { pending.delete(key); });
-    pending.set(key, request);
-    return request;
+    });
   }
 
   function paint(element, source, background) {
@@ -104,14 +135,18 @@
   function bind(element, source, size, options) {
     source = typeof source === "string" ? source : "";
     var background = !!options?.background;
+    var frame = options?.frame || root.Page;
+    var generation = frame?.user_identity_generation;
     var previous = bindings.get(element);
-    if (previous && previous.source === source && previous.size === size && previous.background === background) return previous.done;
-    var current = {source: source, size: size, background: background};
+    if (previous && previous.frame === frame && previous.generation === generation &&
+        previous.source === source && previous.size === size && previous.background === background) return previous.done;
+    var current = {source, size, background, frame, generation};
     bindings.set(element, current);
     if (previous || !source) paint(element, "", previous ? previous.background : background);
     if (!source) { current.done = Promise.resolve(); return current.done; }
-    current.done = get(source, size, options?.frame).then(function (thumbnail) {
-      if (bindings.get(element) === current) paint(element, thumbnail || displayUrl(source, size), background);
+    current.done = get(source, size, frame).then(function (thumbnail) {
+      if (bindings.get(element) !== current || frame?.user_identity_generation !== generation) return;
+      paint(element, thumbnail || displayUrl(source, size), background);
     });
     return current.done;
   }
